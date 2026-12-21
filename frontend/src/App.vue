@@ -1,6 +1,6 @@
 <script setup>
 import { ref, nextTick, onMounted } from 'vue'
-import { health, ask, upload } from './api'
+import { health, askStream, upload } from './api'
 
 const messages = ref([]) // { id, role: 'user'|'assistant'|'system'|'typing', content, sources?, time }
 const input = ref('')
@@ -69,16 +69,21 @@ async function send() {
   push('user', q)
   input.value = ''
   autoReset()
-  const typing = { id: ++msgId, role: 'typing', content: '', time: now() }
-  messages.value.push(typing)
+  const idx = messages.value.length
+  messages.value.push({ id: ++msgId, role: 'assistant', content: '', sources: [], time: now(), streaming: true })
+  const msg = () => messages.value[idx]
   await scrollToBottom()
   try {
-    const r = await ask(q)
-    messages.value = messages.value.filter((m) => m !== typing)
-    push('assistant', r.data.answer, { sources: r.data.sources || [] })
+    await askStream(q, {
+      onSources: (sources) => { msg().sources = sources },
+      onToken: (token) => { msg().content += token; scrollToBottom() },
+      onDone: () => { msg().streaming = false; scrollToBottom() },
+    })
   } catch (e) {
-    messages.value = messages.value.filter((m) => m !== typing)
-    push('assistant', `⚠️ 请求失败：${e.response?.data?.detail || e.message}`)
+    msg().streaming = false
+    if (!msg().content) msg().content = `⚠️ 请求失败：${e.message}`
+    else msg().content += `\n\n⚠️ 中断：${e.message}`
+    scrollToBottom()
   }
 }
 
@@ -136,20 +141,18 @@ onMounted(checkHealth)
         <div v-else-if="m.role === 'assistant'" class="row ai">
           <div class="avatar ai-av">AI</div>
           <div class="bubble ai">
-            <div class="text">{{ m.content }}</div>
-            <div v-if="m.sources && m.sources.length" class="sources">
-              <span class="src-label">引用</span>
-              <span v-for="(s, i) in m.sources" :key="i" class="src-chip">
-                {{ s.source }} · 片段{{ s.chunk }} · {{ s.score }}
-              </span>
+            <div v-if="m.streaming && !m.content" class="typing">
+              <span class="dot"></span><span class="dot"></span><span class="dot"></span>
             </div>
-          </div>
-        </div>
-
-        <div v-else class="row ai">
-          <div class="avatar ai-av">AI</div>
-          <div class="bubble ai typing">
-            <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+            <template v-else>
+              <div class="text">{{ m.content }}</div>
+              <div v-if="m.sources && m.sources.length" class="sources">
+                <span class="src-label">引用</span>
+                <span v-for="(s, i) in m.sources" :key="i" class="src-chip">
+                  {{ s.source }} · 片段{{ s.chunk }} · {{ s.score }}
+                </span>
+              </div>
+            </template>
           </div>
         </div>
       </template>
