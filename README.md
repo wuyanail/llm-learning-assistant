@@ -47,39 +47,49 @@ llm-learning-assistant/
 
 ## 首次搭建
 
+> 本项目环境已就绪（`.venv` 与 `node_modules` 均已安装），以下仅供重新搭建或换机器时参考。
+
 ```powershell
 cd D:\APP\Code\Claude\llm-learning-assistant
 
-# 1) 创建虚拟环境并安装后端依赖
-python -m venv backend\.venv
-backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
+# 1) 创建虚拟环境并安装后端依赖（本机无系统 python，用 DSH 自带 python 作底座）
+& 'C:\Users\wuyan\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe' -m venv .venv
+.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 
-# 2) 安装前端依赖
+# 2) 安装前端依赖（PowerShell 里用 npm.cmd，规避执行策略）
 cd frontend
-npm install
+npm.cmd install
 cd ..
 ```
 
-> 说明：本机无系统 Python 时，可用 DSH 自带 Python 作为 venv 底座：
-> `& 'C:\Users\wuyan\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe' -m venv .venv`
+## 运行（推荐：双击启动脚本）
 
-## 运行
+项目根目录已提供两个启动脚本，**双击即可**（自动使用正确的 python / npm 命令，规避 PowerShell 执行策略与无系统 Python 的问题）：
+
+- `启动后端.cmd` → 启动后端（端口 8000）
+- `启动前端.cmd` → 启动前端（端口 5173，已代理 `/api`、`/health` 到后端）
+
+先双击「启动后端」，再双击「启动前端」，然后浏览器打开 http://localhost:5173 ，即可上传课程资料并提问。
+
+### 或手动在终端运行
 
 **启动后端**（端口 8000）：
 
 ```powershell
-cd backend
-.venv\Scripts\python.exe run.py
+cd D:\APP\Code\Claude\llm-learning-assistant\backend
+..\.venv\Scripts\python.exe run.py
 ```
 
-**启动前端**（端口 5173，已代理 `/api`、`/health` 到后端）：
+**启动前端**（端口 5173）：
 
 ```powershell
-cd frontend
-npm run dev
+cd D:\APP\Code\Claude\llm-learning-assistant\frontend
+npm.cmd run dev
 ```
 
-浏览器打开 http://localhost:5173 ，即可上传课程资料并提问。
+> 注意：
+> - 本机**没有系统级 `python`**，务必使用项目内的 `.venv\Scripts\python.exe`。
+> - 在 PowerShell 里 `npm` 会被解析为 `npm.ps1` 并因「禁止运行脚本」报错，请改用 `npm.cmd`（或直接用上面的 .cmd 启动脚本 / 换成 cmd.exe 终端）。
 
 ## 配置大模型与向量化接口
 

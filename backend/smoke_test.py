@@ -1,7 +1,7 @@
 """端到端冒烟测试：健康检查 + 上传资料 + RAG 问答（模拟向量 + 模拟回答）。
 
-注意：测试会写入 backend/data（已 gitignore）；在 backend 目录下运行：
-    .venv\\Scripts\\python.exe smoke_test.py
+注意：测试会写入 backend/data（已 gitignore）；在项目根目录下运行：
+    .venv\\Scripts\\python.exe backend\\smoke_test.py
 """
 from fastapi.testclient import TestClient
 
