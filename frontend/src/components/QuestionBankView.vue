@@ -48,7 +48,8 @@ const lastSourceId = ref('')
 const filters = reactive({ part: '', chapter: '', search: '' })
 const onlyReview = ref(false)
 const page = ref(1)
-const pageSize = 20
+const pageSize = ref(20) // 每页显示数量，可自定义（10/20/50/100）
+const pageInput = ref('1') // 底部跳转输入框
 const total = ref(0)
 const totalPages = ref(1)
 const questions = ref([])
@@ -126,7 +127,7 @@ async function loadQuestions() {
   const seq = ++loadSeq
   loadingQuestions.value = true
   try {
-    const params = { page: page.value, page_size: pageSize }
+    const params = { page: page.value, page_size: pageSize.value }
     if (filters.part) params.part_code = filters.part
     if (filters.chapter) params.chapter = filters.chapter
     if (filters.search.trim()) params.search = filters.search.trim()
@@ -136,6 +137,7 @@ async function loadQuestions() {
     questions.value = r.data.items || []
     total.value = r.data.total || 0
     totalPages.value = r.data.total_pages || 1
+    pageInput.value = String(page.value)
     if (page.value > totalPages.value) {
       page.value = totalPages.value
       await loadQuestions()
@@ -239,13 +241,46 @@ watch(() => filters.search, () => {
   searchTimer = setTimeout(() => { page.value = 1; loadQuestions() }, 350)
 })
 watch([() => filters.part, () => filters.chapter, onlyReview], () => { page.value = 1; loadQuestions() })
+watch(page, (v) => { pageInput.value = String(v) })
+
+// 页码区间按钮：始终至少显示首页、末页与当前页附近页码，超出部分用省略号
+const visiblePages = computed(() => {
+  const t = totalPages.value
+  const p = page.value
+  if (t <= 7) return Array.from({ length: t }, (_, i) => i + 1)
+  if (p <= 4) return [1, 2, 3, 4, 5, '...', t]
+  if (p >= t - 3) return [1, '...', t - 4, t - 3, t - 2, t - 1, t]
+  return [1, '...', p - 1, p, p + 1, '...', t]
+})
+const rangeStart = computed(() => (total.value === 0 ? 0 : (page.value - 1) * pageSize.value + 1))
+const rangeEnd = computed(() => Math.min(total.value, page.value * pageSize.value))
+
+watch(pageSize, (nv, ov) => {
+  if (nv === ov) return
+  page.value = 1
+  loadQuestions()
+  nextTick(() => browserRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+})
 
 function goPage(n) {
-  const target = Math.min(Math.max(1, n), totalPages.value)
+  const target = Math.min(Math.max(1, Number(n) || 1), totalPages.value)
+  pageInput.value = String(target)
   if (target === page.value) return
   page.value = target
   loadQuestions()
   nextTick(() => browserRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+}
+
+// 在有效页码范围 [1, totalPages] 内自定义跳转
+function goToCustomPage() {
+  const raw = String(pageInput.value ?? '').trim()
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 1 || n > totalPages.value) {
+    showToast(`请输入 1 ~ ${totalPages.value} 之间的页码`, 'err')
+    pageInput.value = String(page.value)
+    return
+  }
+  goPage(n)
 }
 
 function toggleExpanded(id) {
@@ -712,15 +747,47 @@ onBeforeUnmount(() => {
             </div>
           </article>
 
-          <div class="pager">
-            <button class="btn small" :disabled="page <= 1" @click="goPage(1)">« 首页</button>
-            <button class="btn small" :disabled="page <= 1" @click="goPage(page - 1)">‹ 上一页</button>
-            <span class="pager-info">第 <b>{{ page }}</b> / {{ totalPages }} 页 · 共 {{ total }} 题</span>
-            <button class="btn small" :disabled="page >= totalPages" @click="goPage(page + 1)">下一页 ›</button>
-            <button class="btn small" :disabled="page >= totalPages" @click="goPage(totalPages)">末页 »</button>
-          </div>
         </div>
       </section>
+    </div>
+
+    <!-- 固定底部页码栏：始终贴在浏览器可视区域底部 -->
+    <div v-if="!loading && !loadError" class="pager-bar">
+      <div class="pager-summary">
+        <span>共 <b>{{ total }}</b> 题</span>
+        <span v-if="total > 0">当前显示第 {{ rangeStart }}–{{ rangeEnd }} 题</span>
+        <span>第 <b>{{ page }}</b> / {{ totalPages }} 页</span>
+      </div>
+      <div class="pager-pages" role="navigation" aria-label="题目分页">
+        <button class="pg-btn nav" :disabled="page <= 1 || !total" @click="goPage(page - 1)">‹ 上一页</button>
+        <template v-for="(p, idx) in visiblePages" :key="typeof p === 'number' ? 'page-' + p : 'dots-' + idx">
+          <span v-if="p === '...'" class="pg-ellipsis">…</span>
+          <button v-else class="pg-btn num" :class="{ active: p === page }" :disabled="!total" @click="goPage(p)">{{ p }}</button>
+        </template>
+        <button class="pg-btn nav" :disabled="page >= totalPages || !total" @click="goPage(page + 1)">下一页 ›</button>
+      </div>
+      <div class="pager-controls">
+        <label class="page-size-control">
+          每页
+          <select v-model.number="pageSize" class="page-size-select" aria-label="每页显示题数">
+            <option :value="10">10</option>
+            <option :value="20">20</option>
+            <option :value="50">50</option>
+            <option :value="100">100</option>
+          </select>
+          题
+        </label>
+        <span class="page-jump-control">
+          <span>跳至</span>
+          <input
+            v-model="pageInput" class="page-jump-input" type="number" inputmode="numeric"
+            min="1" :max="totalPages" :disabled="!total || totalPages <= 1"
+            aria-label="自定义跳转页码" @keyup.enter="goToCustomPage"
+          />
+          <span>/ {{ totalPages }} 页</span>
+          <button class="pg-btn go" :disabled="!total || totalPages <= 1" @click="goToCustomPage">跳转</button>
+        </span>
+      </div>
     </div>
 
     <!-- Toast -->
@@ -1098,12 +1165,42 @@ onBeforeUnmount(() => {
 .q-exp-title { font-size: 11.5px; font-weight: 700; color: #1d4ed8; margin-bottom: 4px; }
 .q-exp-text { font-size: 12.5px; color: #475569; line-height: 1.85; white-space: pre-wrap; word-break: break-word; }
 .q-exp-images { margin-top: 9px; margin-bottom: 0; }
-.pager { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 7px; padding-top: 12px; }
-.pager-info { font-size: 12px; color: #64748b; margin: 0 6px; }
-.pager-info b { color: #1d4ed8; }
+
+/* 固定底部页码栏 */
+.pager-bar {
+  flex: none;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px;
+  padding: 9px 22px; min-height: 54px; box-sizing: border-box;
+  background: #fff; border-top: 1px solid #e2e8f0;
+  box-shadow: 0 -6px 18px rgba(15, 23, 42, 0.07);
+  z-index: 25;
+}
+.pager-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 12px; font-size: 12px; color: #64748b; white-space: nowrap; }
+.pager-summary b { color: #1d4ed8; }
+.pager-pages { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 5px; flex: 1; min-width: 260px; }
+.pg-btn {
+  height: 30px; min-width: 30px; padding: 0 8px; border: 1px solid #dbe0e7; border-radius: 8px;
+  background: #fff; color: #475569; font-size: 12px; font-family: inherit; cursor: pointer; white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.pg-btn:hover:not(:disabled) { border-color: #93c5fd; color: #1d4ed8; background: #eff6ff; }
+.pg-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+.pg-btn.num { padding: 0 6px; font-weight: 600; }
+.pg-btn.num.active { background: #2563eb; border-color: #2563eb; color: #fff; box-shadow: 0 2px 6px rgba(37, 99, 235, 0.28); }
+.pg-btn.nav { padding: 0 10px; }
+.pg-btn.go { color: #1d4ed8; border-color: #bfdbfe; background: #eff6ff; font-weight: 600; }
+.pg-ellipsis { color: #94a3b8; font-size: 12px; padding: 0 2px; user-select: none; }
+.pager-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 12px; font-size: 12px; color: #64748b; }
+.page-size-control { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.page-size-select { height: 29px; border: 1px solid #dbe0e7; border-radius: 7px; background: #fafbfc; font: inherit; font-size: 12px; color: #334155; padding: 0 4px; outline: none; }
+.page-size-select:focus { border-color: #60a5fa; background: #fff; }
+.page-jump-control { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.page-jump-input { width: 52px; height: 29px; box-sizing: border-box; border: 1px solid #dbe0e7; border-radius: 7px; background: #fafbfc; font: inherit; font-size: 12px; color: #1e293b; text-align: center; padding: 0 4px; outline: none; }
+.page-jump-input:focus { border-color: #60a5fa; background: #fff; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1); }
+.page-jump-input:disabled { opacity: 0.5; }
 
 /* Toast / modal */
-.toast-wrap { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 60; pointer-events: none; }
+.toast-wrap { position: absolute; bottom: 76px; left: 50%; transform: translateX(-50%); z-index: 60; pointer-events: none; }
 .toast { padding: 9px 18px; border-radius: 10px; font-size: 13px; box-shadow: 0 6px 20px rgba(15, 23, 42, 0.18); max-width: 80vw; text-align: center; }
 .toast.ok { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
 .toast.err { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
@@ -1175,9 +1272,16 @@ onBeforeUnmount(() => {
   .stat-grid { grid-template-columns: repeat(3, 1fr); }
   .top-grid { grid-template-columns: 1fr; }
   .sources-card { max-height: none; }
+  .pager-bar { padding: 8px 14px; }
+  .pager-pages { order: 3; flex-basis: 100%; justify-content: center; }
+  .pager-controls { margin-left: auto; }
 }
 @media (max-width: 720px) {
   .qb-scroll { padding: 14px 12px 30px; }
+  .pager-bar { padding: 8px 10px; gap: 7px; }
+  .pager-summary { width: 100%; justify-content: center; }
+  .pager-controls { margin: 0 auto; }
+  .pager-pages { min-width: 0; gap: 4px; }
   .stat-grid { grid-template-columns: repeat(2, 1fr); }
   .file-grid { grid-template-columns: 1fr; }
   .browser-card, .upload-card { padding: 14px 13px; }
