@@ -1,7 +1,18 @@
 @echo off
 chcp 65001 >nul
-title LLM 学习助手 - 后端 (端口 8000)
+title LLM Learning Assistant - Backend (Port 8000)
+setlocal
 cd /d "%~dp0backend"
-rem --restart: 若 8000 端口上是本项目旧后端，会自动结束旧实例再启动，避免端口占用报错
-"..\.venv\Scripts\python.exe" run.py --restart
+if errorlevel 1 (
+  echo [ERROR] backend directory not found: "%~dp0backend"
+  pause
+  exit /b 1
+)
+if not exist "%~dp0.venv\Scripts\python.exe" (
+  echo [ERROR] Python environment not found: "%~dp0.venv\Scripts\python.exe"
+  pause
+  exit /b 1
+)
+"%~dp0.venv\Scripts\python.exe" run.py --restart
 if errorlevel 1 pause
+endlocal
