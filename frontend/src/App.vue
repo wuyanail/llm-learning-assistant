@@ -2,8 +2,9 @@
 import { ref, nextTick, onMounted } from 'vue'
 import { health, askStream, upload } from './api'
 import GraphView from './components/GraphView.vue'
+import ExamView from './components/ExamView.vue'
 
-const tab = ref('chat') // 'chat' | 'graph'
+const tab = ref('chat') // 'chat' | 'graph' | 'exam'
 
 const messages = ref([]) // { id, role: 'user'|'assistant'|'system'|'typing', content, sources?, time }
 const input = ref('')
@@ -128,7 +129,7 @@ onMounted(checkHealth)
 </script>
 
 <template>
-  <div class="app" :class="{ wide: tab === 'graph' }">
+  <div class="app" :class="{ wide: tab !== 'chat' }">
     <header class="topbar">
       <div class="brand">
         <span class="logo">AI</span>
@@ -140,6 +141,7 @@ onMounted(checkHealth)
       <nav class="tabs">
         <button class="tab" :class="{ active: tab === 'chat' }" @click="tab = 'chat'">对话</button>
         <button class="tab" :class="{ active: tab === 'graph' }" @click="tab = 'graph'">知识图谱</button>
+        <button class="tab" :class="{ active: tab === 'exam' }" @click="tab = 'exam'">考试</button>
       </nav>
       <button v-if="tab === 'chat'" class="ghost" @click="clearChat">清空</button>
       <span v-else class="ghost-spacer"></span>
@@ -177,6 +179,7 @@ onMounted(checkHealth)
     </main>
 
     <GraphView v-if="tab === 'graph'" @ask="askAbout" />
+    <ExamView v-if="tab === 'exam'" />
 
     <footer v-show="tab === 'chat'" class="inputbar">
       <button class="icon-btn" title="上传课程资料（PDF/DOCX/TXT）" :disabled="uploading" @click="triggerUpload">

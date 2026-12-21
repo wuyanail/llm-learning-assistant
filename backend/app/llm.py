@@ -37,7 +37,12 @@ def llm_enabled(settings: Settings | None = None) -> bool:
     return (not s.llm_mock) and bool(s.llm_api_key)
 
 
-def chat_complete(messages: list[dict], settings: Settings | None = None, temperature: float = 0.2) -> str:
+def chat_complete(
+    messages: list[dict],
+    settings: Settings | None = None,
+    temperature: float = 0.2,
+    timeout: float = 120.0,
+) -> str:
     """通用的 OpenAI 兼容对话补全（非流式），返回助手文本。"""
     s = settings or get_settings()
     url = s.llm_api_base.rstrip("/") + "/chat/completions"
@@ -45,7 +50,7 @@ def chat_complete(messages: list[dict], settings: Settings | None = None, temper
         url,
         headers={"Authorization": f"Bearer {s.llm_api_key}"},
         json={"model": s.llm_model, "messages": messages, "temperature": temperature},
-        timeout=120,
+        timeout=timeout,
     )
     resp.raise_for_status()
     return resp.json()["choices"][0]["message"]["content"]

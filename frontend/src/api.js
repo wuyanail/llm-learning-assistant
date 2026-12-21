@@ -46,6 +46,16 @@ export const createEdge = (payload) => http.post('/api/graph/edges', payload)
 export const updateEdge = (id, payload) => http.put(`/api/graph/edges/${id}`, payload)
 export const deleteEdge = (id) => http.delete(`/api/graph/edges/${id}`)
 
+// ---------------- 模拟考试 ----------------
+export const getExamOptions = () => http.get('/api/exams/options')
+export const listExams = () => http.get('/api/exams')
+export const generateExam = (payload) => http.post('/api/exams', payload, { timeout: 300000 })
+export const getExam = (id) => http.get(`/api/exams/${id}`)
+export const startExam = (id) => http.post(`/api/exams/${id}/start`)
+export const saveExamAnswers = (id, answers) => http.put(`/api/exams/${id}/answers`, { answers })
+export const submitExam = (id, payload = {}) => http.post(`/api/exams/${id}/submit`, payload, { timeout: 300000 })
+export const deleteExam = (id) => http.delete(`/api/exams/${id}`)
+
 /**
  * 流式问答：通过 fetch + ReadableStream 读取后端 SSE。
  * 回调：onSources(来源数组) / onToken(文本片段) / onDone()
