@@ -6,6 +6,7 @@ venv/
 backend/data/
 backend/.env
 .tmp/
+smoke_*/
 *.egg-info/
 .deps-test/
 .deps/
