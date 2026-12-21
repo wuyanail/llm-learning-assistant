@@ -1,10 +1,11 @@
 <script setup>
-import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
   getGraph, extractGraph, clearGraph, searchGraph,
   createDirectory, renameDirectory, deleteDirectory,
   createNode, updateNode, deleteNode,
   createEdge, updateEdge, deleteEdge,
+  getNodeExplanation, generateNodeExplanation,
 } from '../api'
 
 const emit = defineEmits(['ask'])
@@ -40,6 +41,32 @@ let searchSeq = 0
 const currentDirectory = computed(() => directories.value.find((d) => d.id === currentDirectoryId.value) || null)
 const currentDirName = computed(() => currentDirectory.value?.name || '')
 const searchTokens = computed(() => searchQuery.value.trim().toLowerCase().split(/\s+/).filter(Boolean))
+
+// AI 图文讲解（小窗）状态
+const explain = ref(null) // 后端返回：{ status, explanation, limit, char_count, mode, generated_at }
+const explainLoading = ref(false)
+const explainError = ref('')
+let explainSeq = 0
+const explainReady = computed(() => explain.value?.status === 'ready' && !!explain.value?.explanation)
+const explainModeLabel = computed(() => (explain.value?.mode === 'llm' ? '大模型生成' : '离线智能模板'))
+const EXPLAIN_ICON_PATHS = {
+  definition: 'M4 5a2 2 0 0 1 2-2h5v16H6a2 2 0 0 0-2 2V5zm16 0a2 2 0 0 0-2-2h-5v16h5a2 2 0 0 1 2 2V5z',
+  idea: 'M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2V17h6v-.3c0-.8.4-1.5 1-2A7 7 0 0 0 12 2z',
+  steps: 'M9 6h12M9 12h12M9 18h12M4 6h.01M4 12h.01M4 18h.01',
+  example: 'M12 3l9 4.5-9 4.5-9-4.5L12 3zM3 12l9 4.5 9-4.5M3 16.5L12 21l9-4.5',
+  link: 'M10 13a5 5 0 0 0 7.1.4l2.5-2.5a5 5 0 0 0-7.1-7.1l-1.4 1.4M14 11a5 5 0 0 0-7.1-.4L4.4 13.1a5 5 0 0 0 7.1 7.1l1.4-1.4',
+  tip: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM9.5 12.5l1.8 1.8 3.5-3.8',
+  flash: 'M13 2L3 14h6l-1 8 10-12h-6l1-8z',
+}
+
+function explainIconPath(icon) {
+  return EXPLAIN_ICON_PATHS[icon] || EXPLAIN_ICON_PATHS.idea
+}
+
+function explainCoverStyle(category) {
+  const base = colorFor(category)
+  return { background: `linear-gradient(135deg, ${base} 0%, #1e293b 100%)` }
+}
 
 // ------------------------------------------------------------ 布局与仿真
 const size = reactive({ w: 800, h: 560 })
@@ -744,6 +771,82 @@ async function goToResult(node) {
   centerOnNode(targetId)
 }
 
+// ------------------------------------------------------------ AI 图文讲解（小窗）
+async function requestExplanation(nodeId, regenerate, seq) {
+  explainLoading.value = true
+  explainError.value = ''
+  try {
+    const r = await generateNodeExplanation(nodeId, regenerate)
+    if (seq !== explainSeq) return
+    explain.value = r.data
+    explainLoading.value = false
+  } catch (e) {
+    if (seq !== explainSeq) return
+    explainLoading.value = false
+    explainError.value = errMsg(e)
+  }
+}
+
+async function loadExplanation(nodeId) {
+  const seq = ++explainSeq
+  explain.value = null
+  explainError.value = ''
+  explainLoading.value = true
+  try {
+    const r = await getNodeExplanation(nodeId)
+    if (seq !== explainSeq) return
+    if (r.data.status === 'ready' && r.data.explanation) {
+      explain.value = r.data
+      explainLoading.value = false
+      return
+    }
+    // 尚未生成，或知识点内容/关系已变化导致旧讲解过期：自动生成一份新的
+    await requestExplanation(nodeId, false, seq)
+  } catch (e) {
+    if (seq !== explainSeq) return
+    explainLoading.value = false
+    explainError.value = errMsg(e)
+  }
+}
+
+async function regenerateExplanation() {
+  const node = selectedNode.value
+  if (!node || explainLoading.value) return
+  const seq = ++explainSeq
+  explain.value = null
+  await requestExplanation(node.id, true, seq)
+}
+
+async function retryExplanation() {
+  const node = selectedNode.value
+  if (!node || explainLoading.value) return
+  const seq = ++explainSeq
+  await requestExplanation(node.id, true, seq)
+}
+
+// 选中知识点的内容、所属目录或关联关系发生变化时，自动重新获取/生成对应的图文讲解
+const selectedExplainSignature = computed(() => {
+  const n = selectedNode.value
+  if (!n) return ''
+  const rels = graph.value.edges
+    .filter((e) => e.source_id === n.id || e.target_id === n.id)
+    .map((e) => `${e.source_id}|${e.target_id}|${e.relation}`)
+    .sort()
+    .join(';')
+  return [n.id, n.name, n.description || '', n.category || '', n.directory_id, rels].join('||')
+})
+
+watch(selectedExplainSignature, (sig) => {
+  if (!sig) {
+    explainSeq++
+    explain.value = null
+    explainLoading.value = false
+    explainError.value = ''
+    return
+  }
+  if (selectedNode.value) loadExplanation(selectedNode.value.id)
+})
+
 // ------------------------------------------------------------ 表单：新增 / 编辑
 const modalTitle = computed(() => {
   const m = modal.value
@@ -1245,6 +1348,71 @@ onBeforeUnmount(() => {
             <span v-if="selectedNode.created_at"> · {{ selectedNode.created_at }}</span>
           </div>
         </div>
+        <!-- AI 图文讲解小窗（简约版：仅讲当前知识点，全部可见文字 ≤ 1000 字） -->
+        <div class="explain-box">
+          <div class="explain-head">
+            <span class="explain-heading">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 15l.7 1.8 1.8.7-1.8.7L19 20l-.7-1.8-1.8-.7 1.8-.7L19 15z"/></svg>
+              AI 图文讲解
+            </span>
+            <span v-if="explainReady && explain && explain.char_count !== undefined" class="explain-count" :title="`讲解内容共 ${explain.char_count} 字，硬上限 ${explain.limit || 1000} 字`">{{ explain.char_count }} / {{ explain.limit || 1000 }} 字</span>
+            <button v-if="explainReady && !explainLoading" class="explain-regen" title="重新生成简约讲解" @click="regenerateExplanation">↻ 重新生成</button>
+          </div>
+
+          <div v-if="explainLoading" class="explain-loading">
+            <span class="spinner"></span>
+            <div>
+              <div>AI 正在生成简约图文讲解…</div>
+              <div class="explain-loading-tip">单知识点范围 · 目标 350~700 字 · 硬上限 1000 字</div>
+            </div>
+          </div>
+
+          <div v-else-if="explainError" class="explain-error">
+            <div>生成讲解失败：{{ explainError }}</div>
+            <button class="btn" @click="retryExplanation">重试</button>
+          </div>
+
+          <div v-else-if="explainReady" class="explain-window">
+            <div class="explain-cover" :style="explainCoverStyle(selectedNode.category)">
+              <div class="cover-art" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="42" height="42" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path :d="explainIconPath(explain.explanation.sections[0]?.icon)" /></svg>
+              </div>
+              <div class="cover-text">
+                <div class="cover-eyebrow">知识图文 · {{ dirName(selectedNode.directory_id) }}</div>
+                <div class="cover-title">{{ explain.explanation.title }}</div>
+                <div v-if="explain.explanation.subtitle" class="cover-sub">{{ explain.explanation.subtitle }}</div>
+                <div v-if="explain.explanation.keywords && explain.explanation.keywords.length" class="cover-keywords">
+                  <span v-for="(kw, i) in explain.explanation.keywords" :key="i">#{{ kw }}</span>
+                </div>
+              </div>
+            </div>
+            <div class="explain-sections">
+              <div v-for="(sec, i) in explain.explanation.sections" :key="i" class="explain-section">
+                <span class="ex-ico" :class="'ico-' + (sec.icon || 'idea')">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path :d="explainIconPath(sec.icon)" /></svg>
+                </span>
+                <div class="ex-body">
+                  <div class="ex-heading">{{ sec.heading }}</div>
+                  <div class="ex-text">{{ sec.text }}</div>
+                </div>
+              </div>
+            </div>
+            <div v-if="explain.explanation.takeaway" class="explain-takeaway">
+              <span class="takeaway-star">✦</span>
+              <span>{{ explain.explanation.takeaway }}</span>
+            </div>
+            <div class="explain-foot">
+              <span class="explain-mode" :class="{ llm: explain.mode === 'llm' }">{{ explainModeLabel }}</span>
+              <span>仅讲解当前知识点 · 内容上限 1000 字</span>
+            </div>
+          </div>
+
+          <div v-else class="explain-empty">
+            <p>为「{{ selectedNode.name }}」生成一张简约的图文讲解卡。</p>
+            <button class="btn primary" @click="retryExplanation">生成图文讲解</button>
+          </div>
+        </div>
+
         <div class="d-section-title">关联关系（{{ selectedNodeEdges.length }}）</div>
         <ul class="rel-list">
           <li v-for="item in selectedNodeEdges" :key="item.id">
@@ -1820,7 +1988,7 @@ onBeforeUnmount(() => {
   position: absolute;
   top: 12px;
   right: 12px;
-  width: 300px;
+  width: 324px;
   max-height: calc(100% - 24px);
   overflow-y: auto;
   background: #fff;
@@ -1862,6 +2030,182 @@ onBeforeUnmount(() => {
   word-break: break-word;
 }
 .d-meta { font-size: 11px; color: #94a3b8; line-height: 1.6; word-break: break-all; }
+
+/* AI 图文讲解小窗 */
+.explain-box {
+  margin-top: 12px;
+  border: 1px solid #e6eaf1;
+  border-radius: 12px;
+  background: #f9fafc;
+  overflow: hidden;
+}
+.explain-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 9px 8px 10px;
+  background: #fff;
+  border-bottom: 1px solid #eef1f5;
+}
+.explain-heading { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 700; color: #334155; white-space: nowrap; }
+.explain-heading svg { color: #6366f1; }
+.explain-count {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: #64748b;
+  background: #f1f5f9;
+  border-radius: 999px;
+  padding: 1px 7px;
+  white-space: nowrap;
+}
+.explain-regen {
+  border: 0;
+  background: transparent;
+  color: #2563eb;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 4px;
+  border-radius: 6px;
+  white-space: nowrap;
+  font-family: inherit;
+}
+.explain-regen:hover { background: #eff6ff; }
+.explain-loading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 16px 12px;
+  font-size: 12.5px;
+  color: #475569;
+  line-height: 1.6;
+}
+.explain-loading .spinner { width: 16px; height: 16px; border-width: 2px; flex: none; }
+.explain-loading-tip { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+.explain-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px;
+  font-size: 12px;
+  color: #b91c1c;
+  line-height: 1.6;
+}
+.explain-empty { padding: 16px 12px; text-align: center; font-size: 12.5px; color: #64748b; }
+.explain-empty p { margin: 0 0 10px; line-height: 1.6; }
+.explain-window { background: #fff; }
+.explain-cover {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 13px 12px;
+  color: #fff;
+  overflow: hidden;
+}
+.explain-cover::after {
+  content: '';
+  position: absolute;
+  right: -26px;
+  bottom: -32px;
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.07);
+  pointer-events: none;
+}
+.explain-cover::before {
+  content: '';
+  position: absolute;
+  right: 36px;
+  top: -30px;
+  width: 62px;
+  height: 62px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.06);
+  pointer-events: none;
+}
+.cover-art {
+  flex: none;
+  width: 54px;
+  height: 54px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  display: grid;
+  place-items: center;
+  position: relative;
+  z-index: 1;
+}
+.cover-text { min-width: 0; position: relative; z-index: 1; }
+.cover-eyebrow {
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  opacity: 0.78;
+  margin-bottom: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cover-title { font-size: 16px; font-weight: 800; line-height: 1.35; word-break: break-word; }
+.cover-sub { margin-top: 4px; font-size: 11.5px; line-height: 1.55; opacity: 0.92; word-break: break-word; }
+.cover-keywords { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; }
+.cover-keywords span {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+}
+.explain-sections { padding: 10px 11px 3px; display: flex; flex-direction: column; gap: 9px; }
+.explain-section { display: flex; gap: 8px; align-items: flex-start; }
+.ex-ico {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  background: #eef2ff;
+  color: #4f46e5;
+  margin-top: 1px;
+}
+.ex-ico.ico-definition { background: #eff6ff; color: #2563eb; }
+.ex-ico.ico-idea { background: #faf5ff; color: #9333ea; }
+.ex-ico.ico-steps { background: #ecfeff; color: #0891b2; }
+.ex-ico.ico-example { background: #fff7ed; color: #ea580c; }
+.ex-ico.ico-link { background: #eef2ff; color: #4f46e5; }
+.ex-ico.ico-tip { background: #f0fdf4; color: #16a34a; }
+.ex-ico.ico-flash { background: #fefce8; color: #ca8a04; }
+.ex-body { min-width: 0; }
+.ex-heading { font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 2px; line-height: 1.4; }
+.ex-text { font-size: 12px; line-height: 1.72; color: #556070; word-break: break-word; }
+.explain-takeaway {
+  margin: 2px 11px 0;
+  padding: 8px 9px;
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  border-radius: 9px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: #854d0e;
+}
+.takeaway-star { color: #d97706; flex: none; font-size: 11px; line-height: 1.6; }
+.explain-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px 10px;
+  font-size: 10px;
+  color: #94a3b8;
+  line-height: 1.5;
+}
+.explain-mode { color: #64748b; background: #f1f5f9; border-radius: 999px; padding: 1px 7px; white-space: nowrap; }
+.explain-mode.llm { color: #1d4ed8; background: #eff6ff; }
+
 .d-section-title { margin-top: 14px; font-size: 12px; font-weight: 600; color: #64748b; }
 .rel-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .rel-list li {

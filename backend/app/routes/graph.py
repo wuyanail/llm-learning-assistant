@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from app.config import get_settings
+from app.explain_store import get_explain_store
 from app.graph_extract import extract_graph
 from app.graph_store import get_graph_store
 from app.store import get_store
@@ -283,6 +284,8 @@ def delete_node(node_id: str) -> dict:
         removed = gs.delete_node(node_id)
     except KeyError as e:
         raise _not_found(e) from e
+    # 同步清理该知识点的 AI 图文讲解缓存，避免残留孤儿记录
+    get_explain_store().delete(node_id)
     directory_id = removed.get("directory_id")
     payload = _graph_payload(directory_id)
     payload.update(removed)

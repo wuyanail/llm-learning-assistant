@@ -37,6 +37,11 @@ export const deleteDirectory = (id, cascade = false) =>
 export const createNode = (payload) => http.post('/api/graph/nodes', payload)
 export const updateNode = (id, payload) => http.put(`/api/graph/nodes/${id}`, payload)
 export const deleteNode = (id) => http.delete(`/api/graph/nodes/${id}`)
+
+// AI 图文讲解（简约版，全部可见文字硬上限 1000 字）
+export const getNodeExplanation = (nodeId) => http.get(`/api/graph/nodes/${nodeId}/explain`)
+export const generateNodeExplanation = (nodeId, regenerate = false) =>
+  http.post(`/api/graph/nodes/${nodeId}/explain`, { regenerate })
 export const createEdge = (payload) => http.post('/api/graph/edges', payload)
 export const updateEdge = (id, payload) => http.put(`/api/graph/edges/${id}`, payload)
 export const deleteEdge = (id) => http.delete(`/api/graph/edges/${id}`)

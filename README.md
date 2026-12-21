@@ -1,6 +1,6 @@
 # LLM 学习助手（基于大语言模型的个性化学习规划与知识问答系统）
 
-面向个人学习场景的智能学习辅助系统：将用户上传的课程资料（PDF / DOCX / TXT）经文本抽取、分段、向量化后构建知识库，结合检索增强生成（RAG）提供带来源依据的问答，并从资料中抽取知识点与关系生成可浏览、可编辑的知识图谱；后续逐步扩展个性化学习计划、练习与薄弱点分析、学习分析看板。
+面向个人学习场景的智能学习辅助系统：将用户上传的课程资料（PDF / DOCX / TXT）经文本抽取、分段、向量化后构建知识库，结合检索增强生成（RAG）提供带来源依据的问答，并从资料中抽取知识点与关系生成可浏览、可编辑、可搜索、按自定义分类目录独立管理的知识图谱；每个知识点卡片附带 AI 生成的简约小窗图文讲解（讲解内容硬上限 1000 字）；后续逐步扩展个性化学习计划、练习与薄弱点分析、学习分析看板。
 
 ## 技术栈
 
@@ -13,7 +13,8 @@
 | 大模型 | 可配置 OpenAI 兼容接口，未配置时自动回退模拟回答 |
 | 向量化 | 可配置 OpenAI 兼容接口，未配置时自动回退确定性模拟向量 |
 | 文档解析 | pypdf / python-docx / 纯文本 |
-| 知识图谱 | SQLite 存储节点/关系；大模型抽取（OpenAI 兼容接口）或离线规则抽取；SVG 力导向图浏览与编辑 |
+| 知识图谱 | SQLite 存储目录/节点/关系；大模型抽取（OpenAI 兼容接口）或离线规则抽取；SVG 力导向图浏览与编辑 |
+| AI 图文讲解 | 大模型按「简约版模型技能规范」生成结构化图文卡（硬上限 1000 字）；离线智能模板回退；SQLite 缓存与签名失效 |
 
 ## 目录结构
 
@@ -28,19 +29,25 @@ llm-learning-assistant/
 │   │   ├── embedding.py     # 向量化（接口 / 模拟）
 │   │   ├── llm.py           # 问答生成（接口 / 模拟）
 │   │   ├── store.py         # SQLite+numpy 轻量向量库
-│   │   ├── graph_store.py   # 知识图谱存储（节点/关系 CRUD）
+│   │   ├── graph_store.py   # 知识图谱存储（分类目录/节点/关系 CRUD）
 │   │   ├── graph_extract.py # 知识点与关系抽取（LLM / 规则回退）
-│   │   └── routes/          # health / documents / qa / graph
+│   │   ├── explainer.py     # AI 简约图文讲解生成（模型技能规范 + 1000 字硬上限）
+│   │   ├── explain_store.py # 图文讲解缓存（签名失效判定）
+│   │   └── routes/          # health / documents / qa / graph / explain
 │   ├── requirements.txt
 │   ├── .env.example
-│   └── run.py               # 启动入口
+│   ├── graph_smoke_test.py  # 图谱/目录/搜索后端测试
+│   ├── explain_smoke_test.py# AI 图文讲解后端测试
+│   └── run.py               # 启动入口（自动检测端口占用，支持 --restart）
 ├── frontend/                # Vue 3 + Vite 前端
 │   ├── src/App.vue          # 顶部「对话 / 知识图谱」标签页 + 聊天界面
-│   ├── src/components/GraphView.vue  # 知识图谱画布与编辑面板
+│   ├── src/components/GraphView.vue  # 知识图谱画布、搜索、分类目录与 AI 图文讲解小窗
 │   ├── src/api.js
 │   ├── vite.config.js
 │   └── package.json
-└── docs/
+├── docs/
+│   └── ai-explainer-skill.md # AI 知识讲解图文生成规范（简约版模型技能要求）
+├── 启动后端.cmd / 重启后端.cmd / 启动前端.cmd  # 一键启动/重启脚本
 ```
 
 ## 环境要求
@@ -68,9 +75,10 @@ cd ..
 
 ## 运行（推荐：双击启动脚本）
 
-项目根目录已提供两个启动脚本，**双击即可**（自动使用正确的 python / npm 命令，规避 PowerShell 执行策略与无系统 Python 的问题）：
+项目根目录已提供三个启动脚本，**双击即可**（自动使用正确的 python / npm 命令，规避 PowerShell 执行策略与无系统 Python 的问题）：
 
-- `启动后端.cmd` → 启动后端（端口 8000）
+- `启动后端.cmd` → 启动后端（端口 8000）；若 8000 上是本项目旧后端，会自动结束旧实例并启动新实例
+- `重启后端.cmd` → 重启后端（加载最新代码，等价于 `run.py --restart`）
 - `启动前端.cmd` → 启动前端（端口 5173，已代理 `/api`、`/health` 到后端）
 
 先双击「启动后端」，再双击「启动前端」，然后浏览器打开 http://localhost:5173 ，即可上传课程资料并提问。
@@ -82,6 +90,8 @@ cd ..
 ```powershell
 cd D:\APP\Code\Claude\llm-learning-assistant\backend
 ..\.venv\Scripts\python.exe run.py
+# 若已有本项目旧后端占用 8000，想自动替换重启：
+..\.venv\Scripts\python.exe run.py --restart
 ```
 
 **启动前端**（端口 5173）：
@@ -94,6 +104,15 @@ npm.cmd run dev
 > 注意：
 > - 本机**没有系统级 `python`**，务必使用项目内的 `.venv\Scripts\python.exe`。
 > - 在 PowerShell 里 `npm` 会被解析为 `npm.ps1` 并因「禁止运行脚本」报错，请改用 `npm.cmd`（或直接用上面的 .cmd 启动脚本 / 换成 cmd.exe 终端）。
+
+### 8000 端口占用处理（已内置）
+
+以前重复双击启动脚本，旧后端仍在运行就会让新进程报「端口被占用 / WinError 10048」。现在后端启动器会自动处理：
+
+- **重复启动**：运行 `run.py` 时若发现 8000 端口上已是本项目后端（通过 `/health` 返回的应用名确认），直接友好提示「已在运行，无需重复启动」并正常退出，不再报错；
+- **自动重启**：`启动后端.cmd` / `重启后端.cmd` / `run.py --restart` 会先找到占用端口的本项目旧后端进程并安全结束它，等端口释放后再启动新实例（不会影响其它程序）；
+- **被其它程序占用**：不会误杀，只打印占用进程 PID 与处理建议；也可临时指定端口 `python run.py --port 8001`；
+- `run.py` 仍默认单进程启动（不启用 reload），避免多进程残留占用端口；需要热重载可设环境变量 `RELOAD=1`。
 
 ## 配置大模型与向量化接口
 
@@ -141,6 +160,13 @@ EMBEDDING_MOCK=false
   - 「＋ 关系」新增有向关系（起点、关系名称、终点，关系名称支持自定义）、在关系详情中编辑或删除；
   - 节点详情面板中也可直接删除单条关联关系；
   - 「清空」可清空当前目录；「重新布局」重新排布。
+- **AI 图文讲解小窗**：选中知识点后，右侧详情卡片会附带一个「AI 图文讲解」小窗，由 AI 自动生成对应知识点的**简约图文讲解卡**（首次生成后持久化缓存，再次打开秒开）：
+  - **图文形式**：渐变主题封面的知识图卡（大图标、知识点标题、副标题、关键词标签）+ 带彩色小图标的分节正文（默认「是什么 / 怎么理解 / 关联看什么 / 学习提示」等，由 AI 按知识点组织）+ 一句话记忆点；
+  - **严格限制讲解内容不超过 1000 字**：小窗顶部实时显示 `已生成字数 / 1000 字`；字数按全部可见文字统计（标题、副标题、关键词、各节小标题与正文、记忆点，含标点），后端在规范化阶段做硬截断，任何情况下都不会超过 1000 字符；模型目标为 350~700 字，宁短勿长；
+  - **每个知识点内容范围受限（模型技能要求 · 简约版）**：一个讲解只讲当前一个知识点，不扩展到整章、不堆砌资料原文、不编造资料中没有的事实；最多 4 个小节，每节只讲 1 个核心观点、正文 1~3 句；关键词 2~4 个。完整规范见 [AI 讲解模型技能规范](docs/ai-explainer-skill.md)，运行时也可通过 `GET /api/explain/skill` 查看当前提示词；
+  - **真实大模型生成**：配置了接口时按规范输出结构化 JSON（`title / subtitle / keywords / sections[{heading,icon,text}] / takeaway`）；未配置或接口异常时自动回退到**离线智能模板**（同样遵守同一简约规范与 1000 字上限，界面标注生成方式），保证无接口也可用；
+  - **自动加载 / 重新生成 / 失效更新**：选中知识点时自动读取缓存或生成；小窗右上角可「↻ 重新生成」；当知识点名称、描述、类型、所属目录或其关联关系发生变化时，旧讲解自动失效并在下次查看时重新生成；删除知识点会同步清理讲解缓存；
+  - **持久化**：讲解缓存在 `backend/data/store/explanations.sqlite3`（与图谱、向量库相互独立）。
 - 数据持久化在 `backend/data/store/graph.sqlite3`（directories / nodes / edges 三张表），与向量库 `knowledge.sqlite3` 相互独立。
 
 ## API 概览
@@ -166,6 +192,9 @@ EMBEDDING_MOCK=false
 | POST | `/api/graph/edges` | 新增关系（`source_id`、`target_id`、`relation`；两个节点须在同一目录） |
 | PUT | `/api/graph/edges/{id}` | 修改关系 |
 | DELETE | `/api/graph/edges/{id}` | 删除关系 |
+| GET | `/api/graph/nodes/{id}/explain` | 查询知识点当前的 AI 图文讲解状态：`ready`（可直接展示）/ `stale`（内容已变需重生成）/ `none`；返回 `explanation`、`char_count`、`limit: 1000`、`mode` 等 |
+| POST | `/api/graph/nodes/{id}/explain` | 生成或重新生成 AI 简约图文讲解（JSON：`{"regenerate": false}`；`true` 为强制重新生成）。全部可见文字保证 ≤ 1000 字符，返回 `explanation`、`char_count`、`limit`、`mode` |
+| GET | `/api/explain/skill` | 查看当前「AI 知识讲解图文生成规范（简约版）」模型技能提示词、字数上限、目标字数与最大小节数 |
 | GET | `/docs` | Swagger 接口文档 |
 
 ## 后续规划（对应课题任务）
