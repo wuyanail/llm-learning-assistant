@@ -1,6 +1,6 @@
 # LLM 学习助手（基于大语言模型的个性化学习规划与知识问答系统）
 
-面向个人学习场景的智能学习辅助系统：将用户上传的课程资料（PDF / DOCX / TXT）经文本抽取、分段、向量化后构建知识库，结合检索增强生成（RAG）提供带来源依据的问答，并逐步扩展个性化学习计划、练习与薄弱点分析、学习分析看板。
+面向个人学习场景的智能学习辅助系统：将用户上传的课程资料（PDF / DOCX / TXT）经文本抽取、分段、向量化后构建知识库，结合检索增强生成（RAG）提供带来源依据的问答，并从资料中抽取知识点与关系生成可浏览、可编辑的知识图谱；后续逐步扩展个性化学习计划、练习与薄弱点分析、学习分析看板。
 
 ## 技术栈
 
@@ -13,6 +13,7 @@
 | 大模型 | 可配置 OpenAI 兼容接口，未配置时自动回退模拟回答 |
 | 向量化 | 可配置 OpenAI 兼容接口，未配置时自动回退确定性模拟向量 |
 | 文档解析 | pypdf / python-docx / 纯文本 |
+| 知识图谱 | SQLite 存储节点/关系；大模型抽取（OpenAI 兼容接口）或离线规则抽取；SVG 力导向图浏览与编辑 |
 
 ## 目录结构
 
@@ -27,12 +28,15 @@ llm-learning-assistant/
 │   │   ├── embedding.py     # 向量化（接口 / 模拟）
 │   │   ├── llm.py           # 问答生成（接口 / 模拟）
 │   │   ├── store.py         # SQLite+numpy 轻量向量库
-│   │   └── routes/          # health / documents / qa
+│   │   ├── graph_store.py   # 知识图谱存储（节点/关系 CRUD）
+│   │   ├── graph_extract.py # 知识点与关系抽取（LLM / 规则回退）
+│   │   └── routes/          # health / documents / qa / graph
 │   ├── requirements.txt
 │   ├── .env.example
 │   └── run.py               # 启动入口
 ├── frontend/                # Vue 3 + Vite 前端
-│   ├── src/App.vue
+│   ├── src/App.vue          # 顶部「对话 / 知识图谱」标签页 + 聊天界面
+│   ├── src/components/GraphView.vue  # 知识图谱画布与编辑面板
 │   ├── src/api.js
 │   ├── vite.config.js
 │   └── package.json
@@ -113,6 +117,22 @@ EMBEDDING_MOCK=false
 
 > 向量库选型说明：优先尝试了 ChromaDB，但其 1.x 的 Rust SQLite 后端在部分 Windows 环境（含本机受限工作区）下无法打开数据库文件，0.x 又需本机编译 `chroma-hnswlib`。为保证开箱即用，本脚手架改用 SQLite + numpy 的轻量向量存储（零原生依赖、已验证可用）；数据规模增大后可平滑替换为 Chroma 或 FAISS。
 
+## 知识图谱
+
+在页面顶部切换到「知识图谱」标签即可使用：
+
+- **自动抽取**：上传课程资料后，点击「从资料抽取」可选择「全部资料」或某一份资料。系统抽取知识点（名称、分类、描述）及有向关系（包含、属于、组成、基于、依赖、使用、相关等），并合并进现有图谱（重复执行不会产生重复节点/关系）。
+  - 配置了真实大模型（`LLM_MOCK=false` 且填写 `LLM_API_KEY`）时：由大模型阅读资料并按 JSON 结构抽取，关系更丰富、更准确；
+  - 未配置或接口异常时：自动回退到**离线规则抽取**（识别标题层级、定义句「X 是/指/称为…」、「包含/由…组成」列举项、常见关系动词等），无需任何外部服务即可演示。
+- **浏览**：力导向布局自动排布，支持拖拽节点、拖动空白平移、滚轮/按钮缩放、适应窗口；节点大小反映关联数量，颜色区分分类，箭头表示关系方向。
+- **查看详情**：点击节点可看描述、来源与所有关联关系，并可直接「向 AI 提问」跳回对话页提问；点击关系可看起止知识点。
+- **人工修改**：
+  - 「＋ 知识点」新增、编辑弹窗修改名称/分类/描述、删除（会同时删除其关联关系）；
+  - 「＋ 关系」新增有向关系（起点、关系名称、终点，关系名称支持自定义）、在关系详情中编辑或删除；
+  - 节点详情面板中也可直接删除单条关联关系；
+  - 「清空」可清空整张图谱；「重新布局」重新排布。
+- 数据持久化在 `backend/data/store/graph.sqlite3`，与向量库 `knowledge.sqlite3` 相互独立。
+
 ## API 概览
 
 | 方法 | 路径 | 说明 |
@@ -121,6 +141,16 @@ EMBEDDING_MOCK=false
 | GET | `/` | 服务信息 |
 | POST | `/api/documents/upload` | 上传 PDF/DOCX/TXT（multipart 字段 `file`） |
 | POST | `/api/qa/ask` | 提问（JSON：`{"question": "..."}`），返回 `answer` 与 `sources` |
+| POST | `/api/qa/ask/stream` | 流式提问（SSE：`sources` → `token`… → `done`） |
+| GET | `/api/graph` | 获取知识图谱（`nodes`、`edges`）及可用于抽取的 `documents` |
+| POST | `/api/graph/extract` | 从资料抽取并合并（JSON：`{"source": null}` 表示全部资料，或指定文件名） |
+| DELETE | `/api/graph` | 清空知识图谱 |
+| POST | `/api/graph/nodes` | 新增知识点（`name`、`description`、`category`） |
+| PUT | `/api/graph/nodes/{id}` | 修改知识点 |
+| DELETE | `/api/graph/nodes/{id}` | 删除知识点（级联删除其关系） |
+| POST | `/api/graph/edges` | 新增关系（`source_id`、`target_id`、`relation`） |
+| PUT | `/api/graph/edges/{id}` | 修改关系 |
+| DELETE | `/api/graph/edges/{id}` | 删除关系 |
 | GET | `/docs` | Swagger 接口文档 |
 
 ## 后续规划（对应课题任务）

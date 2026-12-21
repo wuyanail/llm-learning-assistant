@@ -3,7 +3,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
-from app.routes import documents, health, qa
+from app.routes import documents, graph, health, qa
 
 app = FastAPI(title=get_settings().app_name)
 
@@ -17,6 +17,7 @@ app.add_middleware(
 app.include_router(health.router, tags=["health"])
 app.include_router(documents.router, prefix="/api", tags=["documents"])
 app.include_router(qa.router, prefix="/api", tags=["qa"])
+app.include_router(graph.router, prefix="/api", tags=["graph"])
 
 
 @app.get("/")

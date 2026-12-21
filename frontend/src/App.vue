@@ -1,6 +1,9 @@
 <script setup>
 import { ref, nextTick, onMounted } from 'vue'
 import { health, askStream, upload } from './api'
+import GraphView from './components/GraphView.vue'
+
+const tab = ref('chat') // 'chat' | 'graph'
 
 const messages = ref([]) // { id, role: 'user'|'assistant'|'system'|'typing', content, sources?, time }
 const input = ref('')
@@ -111,11 +114,21 @@ function clearChat() {
   messages.value = []
 }
 
+// 从知识图谱详情面板发起提问：切回对话页并发送
+function askAbout(question) {
+  tab.value = 'chat'
+  nextTick(() => {
+    input.value = question
+    autoReset()
+    send()
+  })
+}
+
 onMounted(checkHealth)
 </script>
 
 <template>
-  <div class="app">
+  <div class="app" :class="{ wide: tab === 'graph' }">
     <header class="topbar">
       <div class="brand">
         <span class="logo">AI</span>
@@ -124,10 +137,15 @@ onMounted(checkHealth)
           <i class="dot"></i>{{ connected === true ? '在线' : connected === false ? '离线' : '连接中' }}
         </span>
       </div>
-      <button class="ghost" @click="clearChat">清空</button>
+      <nav class="tabs">
+        <button class="tab" :class="{ active: tab === 'chat' }" @click="tab = 'chat'">对话</button>
+        <button class="tab" :class="{ active: tab === 'graph' }" @click="tab = 'graph'">知识图谱</button>
+      </nav>
+      <button v-if="tab === 'chat'" class="ghost" @click="clearChat">清空</button>
+      <span v-else class="ghost-spacer"></span>
     </header>
 
-    <main ref="chatEl" class="chat">
+    <main v-show="tab === 'chat'" ref="chatEl" class="chat">
       <template v-for="m in messages" :key="m.id">
         <div v-if="m.role === 'system'" class="sys">{{ m.content }}</div>
 
@@ -158,7 +176,9 @@ onMounted(checkHealth)
       </template>
     </main>
 
-    <footer class="inputbar">
+    <GraphView v-if="tab === 'graph'" @ask="askAbout" />
+
+    <footer v-show="tab === 'chat'" class="inputbar">
       <button class="icon-btn" title="上传课程资料（PDF/DOCX/TXT）" :disabled="uploading" @click="triggerUpload">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
       </button>
@@ -196,7 +216,9 @@ body {
   margin: 0 auto;
   background: #f7f8fa;
   box-shadow: 0 0 30px rgba(0, 0, 0, 0.06);
+  transition: max-width 0.2s ease;
 }
+.app.wide { max-width: 1180px; }
 
 /* 顶栏 */
 .topbar {
@@ -230,6 +252,32 @@ body {
   font-size: 13px; cursor: pointer; padding: 6px 10px; border-radius: 8px;
 }
 .ghost:hover { background: #f0f2f5; color: #333; }
+.ghost-spacer { width: 44px; }
+.tabs {
+  display: flex;
+  gap: 4px;
+  background: #f1f3f6;
+  padding: 3px;
+  border-radius: 10px;
+}
+.tab {
+  border: 0;
+  background: transparent;
+  padding: 6px 16px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: #5b6472;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background 0.15s, color 0.15s;
+}
+.tab:hover { color: #333; }
+.tab.active {
+  background: #fff;
+  color: #2563eb;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
 
 /* 聊天区 */
 .chat {

@@ -10,6 +10,17 @@ export const upload = (file) => {
   return http.post('/api/documents/upload', fd)
 }
 
+// ---------------- 知识图谱 ----------------
+export const getGraph = () => http.get('/api/graph')
+export const extractGraph = (source = null) => http.post('/api/graph/extract', { source })
+export const clearGraph = () => http.delete('/api/graph')
+export const createNode = (payload) => http.post('/api/graph/nodes', payload)
+export const updateNode = (id, payload) => http.put(`/api/graph/nodes/${id}`, payload)
+export const deleteNode = (id) => http.delete(`/api/graph/nodes/${id}`)
+export const createEdge = (payload) => http.post('/api/graph/edges', payload)
+export const updateEdge = (id, payload) => http.put(`/api/graph/edges/${id}`, payload)
+export const deleteEdge = (id) => http.delete(`/api/graph/edges/${id}`)
+
 /**
  * 流式问答：通过 fetch + ReadableStream 读取后端 SSE。
  * 回调：onSources(来源数组) / onToken(文本片段) / onDone()

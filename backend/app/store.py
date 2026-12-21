@@ -72,6 +72,37 @@ class VectorStore:
         return {"documents": [documents], "metadatas": [metadatas], "distances": [distances]}
 
 
+    def list_chunks(self, source: str | None = None) -> list[dict]:
+        """返回已入库的文本片段（可按资料来源文件名过滤），供知识图谱抽取使用。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT id, document, metadata FROM chunks ORDER BY rowid").fetchall()
+            finally:
+                conn.close()
+        result: list[dict] = []
+        for cid, document, metadata in rows:
+            meta = json.loads(metadata)
+            if source is not None and meta.get("source") != source:
+                continue
+            result.append({"id": cid, "document": document, "metadata": meta})
+        return result
+
+    def list_sources(self) -> list[dict]:
+        """返回各资料来源及其片段数量。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT metadata FROM chunks").fetchall()
+            finally:
+                conn.close()
+        counts: dict[str, int] = {}
+        for (metadata,) in rows:
+            src = json.loads(metadata).get("source") or "未知资料"
+            counts[src] = counts.get(src, 0) + 1
+        return [{"source": name, "chunks": count} for name, count in counts.items()]
+
+
 @lru_cache
 def get_store() -> VectorStore:
     return VectorStore(get_settings().store_dir)

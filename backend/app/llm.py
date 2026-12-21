@@ -31,6 +31,26 @@ def _mock_answer(question: str, contexts: list[str]) -> str:
     )
 
 
+def llm_enabled(settings: Settings | None = None) -> bool:
+    """是否启用了真实大模型接口（否则走模拟/规则回退）。"""
+    s = settings or get_settings()
+    return (not s.llm_mock) and bool(s.llm_api_key)
+
+
+def chat_complete(messages: list[dict], settings: Settings | None = None, temperature: float = 0.2) -> str:
+    """通用的 OpenAI 兼容对话补全（非流式），返回助手文本。"""
+    s = settings or get_settings()
+    url = s.llm_api_base.rstrip("/") + "/chat/completions"
+    resp = httpx.post(
+        url,
+        headers={"Authorization": f"Bearer {s.llm_api_key}"},
+        json={"model": s.llm_model, "messages": messages, "temperature": temperature},
+        timeout=120,
+    )
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]["content"]
+
+
 def answer_question(question: str, contexts: list[str], settings: Settings | None = None) -> str:
     s = settings or get_settings()
     if (not s.llm_mock) and bool(s.llm_api_key):

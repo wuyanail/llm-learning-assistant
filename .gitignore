@@ -10,6 +10,8 @@ smoke_*/
 *.egg-info/
 .deps-test/
 .deps/
+.run/
+backend/_test_tmp/
 
 # Node
 node_modules/
