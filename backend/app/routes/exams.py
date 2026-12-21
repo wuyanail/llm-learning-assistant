@@ -71,6 +71,8 @@ def _sanitize_question(q: dict) -> dict:
     }
     if q["type"] == "choice":
         base["options"] = q["options"]
+    if q.get("images"):
+        base["images"] = q["images"]
     return base
 
 

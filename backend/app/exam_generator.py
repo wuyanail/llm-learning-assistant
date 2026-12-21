@@ -634,8 +634,8 @@ def _bank_topics_from_chosen(chosen: list[dict]) -> list[dict]:
     for g in groups.values():
         snippets = []
         for it in g["items"][:3]:
-            stem = _clip(_norm_text(it.get("stem")), 70)
-            exp = _clip(_norm_text(it.get("explanation")), 110)
+            stem = _clip(_norm_text(it.get("stem")) or "（题干为图片，见原题图）", 70)
+            exp = _clip(_norm_text(it.get("explanation")) or "（解析为图片，见原解析图）", 110)
             snippets.append(f"题目涉及：{stem}；解析要点：{exp}")
         topics.append(
             {
@@ -651,22 +651,34 @@ def _bank_topics_from_chosen(chosen: list[dict]) -> list[dict]:
 
 
 def bank_choice_to_exam_question(item: dict) -> dict:
-    """把题目仓库的一道可用单选题转换为模拟考试选择题结构。"""
-    options = list(item.get("options") or [])
+    """把题目仓库的一道可用单选题转换为模拟考试选择题结构（支持题干/选项/解析带图片）。"""
+    options = [str(o).strip() for o in (item.get("options") or [])]
     answer = str(item.get("answer") or "").strip().upper()
-    if len(options) != 4 or any(not str(o).strip() for o in options) or answer not in ("A", "B", "C", "D"):
+    images = item.get("images") or {}
+
+    def has_img(target: str) -> bool:
+        return bool(images.get(target))
+
+    if len(options) != 4 or any(not options[i] and not has_img(f"option:{letter}") for i, letter in enumerate("ABCD")):
+        raise ValueError("题库题目不是可自动判分的四选一单选题（选项需有文字或图片）")
+    if not str(item.get("stem") or "").strip() and not has_img("stem"):
+        raise ValueError("题库题目缺少题干")
+    if not str(item.get("explanation") or "").strip() and not has_img("explanation"):
+        raise ValueError("题库题目缺少解析")
+    if answer not in ("A", "B", "C", "D"):
         raise ValueError("题库题目不是可自动判分的四选一单选题")
     chapter_label = f"{item.get('part_name') or '题库'} · 第 {item.get('chapter_key') or ''} 章 {item.get('chapter_title') or ''}".strip()
     return {
         "type": "choice",
-        "stem": item["stem"],
-        "options": [str(o).strip() for o in options],
+        "stem": str(item.get("stem") or "").strip(),
+        "options": options,
         "answer": answer,
-        "explanation": item.get("explanation") or "",
+        "explanation": str(item.get("explanation") or "").strip(),
         "knowledge_point_id": f"bank:{item.get('id')}",
         "knowledge_point_name": chapter_label,
         "bank_question_id": item.get("id"),
         "bank_origin": item.get("origin") or "local",
+        "images": images,
     }
 
 

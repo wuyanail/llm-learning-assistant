@@ -44,6 +44,7 @@ const submitError = ref('')
 const confirmSubmit = ref(false)
 const deleteTarget = ref(null)
 const resultFilter = ref('all')
+const previewImage = ref(null) // 题目图片放大预览
 
 let timerId = null
 let endTs = 0
@@ -124,6 +125,20 @@ const wrongCount = computed(() => resultQuestions.value.filter((q) => isResultWr
 // ------------------------------------------------------------ 通用工具
 function errMsg(e) {
   return e?.response?.data?.detail || e?.message || '请求失败'
+}
+
+// 题目图片附件：题干 / 选项 A-D / 解析
+function targetImages(q, target) {
+  return (q && q.images && q.images[target]) || []
+}
+function stemImages(q) {
+  return targetImages(q, 'stem')
+}
+function optionImages(q, letter) {
+  return targetImages(q, 'option:' + letter)
+}
+function explanationImages(q) {
+  return targetImages(q, 'explanation')
 }
 
 function showToast(text, kind = 'ok') {
@@ -851,17 +866,34 @@ onBeforeUnmount(() => {
               <span class="q-score">{{ currentQuestion.score }} 分</span>
               <span class="kp-chip" :title="'本题对应知识点'">知识点：{{ currentQuestion.knowledge_point_name }}</span>
             </div>
-            <div class="q-stem">{{ currentIndex + 1 }}. {{ currentQuestion.stem }}</div>
+            <div class="q-stem">{{ currentIndex + 1 }}. {{ currentQuestion.stem || '（题干为图片，请结合下方图片作答）' }}</div>
+            <div v-if="stemImages(currentQuestion).length" class="q-stem-images">
+              <div v-for="img in stemImages(currentQuestion)" :key="img.id" class="exam-img-card">
+                <img :src="img.url" :alt="img.original_name || '题干图片'" @click="previewImage = img" />
+                <button type="button" class="img-zoom-btn" @click="previewImage = img">放大</button>
+              </div>
+            </div>
 
             <div v-if="currentQuestion.type === 'choice'" class="options">
-              <button
-                v-for="(opt, oi) in currentQuestion.options" :key="oi" type="button"
+              <div class="options-caption">选项（展开式 · 点击选择，带图片的选项可放大查看）</div>
+              <div
+                v-for="(opt, oi) in currentQuestion.options" :key="oi"
                 class="opt-card" :class="{ selected: answers[currentQuestion.id] === LETTERS[oi] }"
-                @click="selectChoice(LETTERS[oi])"
+                role="button" tabindex="0" @click="selectChoice(LETTERS[oi])"
+                @keydown.enter.prevent="selectChoice(LETTERS[oi])" @keydown.space.prevent="selectChoice(LETTERS[oi])"
               >
                 <span class="opt-key">{{ LETTERS[oi] }}</span>
-                <span class="opt-text">{{ opt }}</span>
-              </button>
+                <div class="opt-body">
+                  <span v-if="opt || !optionImages(currentQuestion, LETTERS[oi]).length" class="opt-text">{{ opt || '（选项为图片，请查看下方图片）' }}</span>
+                  <div v-if="optionImages(currentQuestion, LETTERS[oi]).length" class="opt-images">
+                    <div v-for="img in optionImages(currentQuestion, LETTERS[oi])" :key="img.id" class="exam-img-card option-img">
+                      <img :src="img.url" :alt="img.original_name || ('选项' + LETTERS[oi] + '图片')" />
+                      <button type="button" class="img-zoom-btn" @click.stop="previewImage = img">放大</button>
+                    </div>
+                  </div>
+                </div>
+                <span v-if="answers[currentQuestion.id] === LETTERS[oi]" class="opt-selected-mark">已选</span>
+              </div>
             </div>
 
             <div v-else class="subjective-box">
@@ -972,14 +1004,28 @@ onBeforeUnmount(() => {
               <template v-if="q.type === 'choice'"> · {{ q.is_correct ? '正确' : '错误' }}</template>
             </span>
           </div>
-          <div class="rv-stem">{{ q.stem }}</div>
+          <div class="rv-stem">{{ q.stem || '（题干为图片，见下方图片）' }}</div>
+          <div v-if="stemImages(q).length" class="rv-images rv-stem-images">
+            <div v-for="img in stemImages(q)" :key="img.id" class="exam-img-card review-img">
+              <img :src="img.url" :alt="img.original_name || '题干图片'" @click="previewImage = img" />
+              <button type="button" class="img-zoom-btn" @click="previewImage = img">放大</button>
+            </div>
+          </div>
 
           <!-- 选择题回顾 -->
           <template v-if="q.type === 'choice'">
             <div class="rv-options">
               <div v-for="(opt, oi) in q.options" :key="oi" class="rv-opt" :class="resultOptionClass(q, LETTERS[oi])">
                 <span class="rv-opt-key">{{ LETTERS[oi] }}</span>
-                <span class="rv-opt-text">{{ opt }}</span>
+                <div class="rv-opt-body">
+                  <span v-if="opt || !optionImages(q, LETTERS[oi]).length" class="rv-opt-text">{{ opt || '（选项为图片，见下方图片）' }}</span>
+                  <div v-if="optionImages(q, LETTERS[oi]).length" class="rv-images">
+                    <div v-for="img in optionImages(q, LETTERS[oi])" :key="img.id" class="exam-img-card review-img">
+                      <img :src="img.url" :alt="img.original_name || ('选项' + LETTERS[oi] + '图片')" @click="previewImage = img" />
+                      <button type="button" class="img-zoom-btn" @click="previewImage = img">放大</button>
+                    </div>
+                  </div>
+                </div>
                 <span v-if="LETTERS[oi] === q.answer" class="rv-opt-flag correct">正确答案</span>
                 <span v-if="LETTERS[oi] === q.user_answer && LETTERS[oi] !== q.answer" class="rv-opt-flag wrong">你的选择</span>
               </div>
@@ -1018,7 +1064,13 @@ onBeforeUnmount(() => {
 
           <div class="rv-explanation">
             <span class="exp-tag">解析</span>
-            <span>{{ q.explanation }}</span>
+            <span>{{ q.explanation || (explanationImages(q).length ? '（详细解析见下方图片）' : '（无文字解析）') }}</span>
+          </div>
+          <div v-if="explanationImages(q).length" class="rv-images rv-exp-images">
+            <div v-for="img in explanationImages(q)" :key="img.id" class="exam-img-card review-img">
+              <img :src="img.url" :alt="img.original_name || '解析图片'" @click="previewImage = img" />
+              <button type="button" class="img-zoom-btn" @click="previewImage = img">放大</button>
+            </div>
           </div>
         </div>
       </div>
@@ -1054,6 +1106,17 @@ onBeforeUnmount(() => {
         <div class="modal-actions">
           <button class="btn" :disabled="submitting" @click="confirmSubmit = false">继续答题</button>
           <button class="btn primary" :disabled="submitting" @click="submitCurrent(false)">确认交卷并判分</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 题目图片放大预览 -->
+    <div v-if="previewImage" class="preview-overlay" @click="previewImage = null">
+      <div class="preview-inner" @click.stop>
+        <img :src="previewImage.url" :alt="previewImage.original_name || '题目图片'" />
+        <div class="preview-bar">
+          <span>{{ previewImage.original_name || '题目图片' }}</span>
+          <button class="btn small" @click="previewImage = null">关闭</button>
         </div>
       </div>
     </div>
@@ -1388,15 +1451,27 @@ onBeforeUnmount(() => {
 .q-type.subjective { color: #7c3aed; background: #f5f3ff; }
 .q-score { font-size: 11.5px; color: #64748b; }
 .kp-chip { font-size: 11px; color: #475569; background: #f1f5f9; border-radius: 999px; padding: 2px 9px; margin-left: auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.q-stem { font-size: 16px; font-weight: 600; color: #0f172a; line-height: 1.8; margin-bottom: 18px; word-break: break-word; }
+.q-stem { font-size: 16px; font-weight: 600; color: #0f172a; line-height: 1.8; margin-bottom: 14px; word-break: break-word; white-space: pre-wrap; }
+.q-stem-images { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+.exam-img-card { position: relative; display: inline-flex; flex-direction: column; border: 1px solid #dbe4ee; border-radius: 10px; overflow: hidden; background: #fff; }
+.exam-img-card img { display: block; max-width: 280px; max-height: 210px; object-fit: contain; background: #fff; cursor: zoom-in; }
+.exam-img-card.option-img img { max-width: 240px; max-height: 170px; }
+.exam-img-card.review-img img { max-width: 240px; max-height: 170px; }
+.img-zoom-btn {
+  align-self: flex-end; border: 0; background: #f1f5f9; color: #475569; font-size: 10.5px;
+  padding: 2px 8px; cursor: pointer; font-family: inherit; width: 100%; text-align: right;
+}
+.img-zoom-btn:hover { background: #dbeafe; color: #1d4ed8; }
+.options-caption { font-size: 11.5px; color: #94a3b8; margin-bottom: 1px; }
 .options { display: flex; flex-direction: column; gap: 10px; }
 .opt-card {
-  display: flex; align-items: flex-start; gap: 11px; text-align: left;
+  display: flex; align-items: flex-start; gap: 11px; text-align: left; width: 100%; box-sizing: border-box;
   padding: 12px 14px; border: 1.5px solid #e2e8f0; border-radius: 12px;
   background: #fbfcfd; cursor: pointer; font-family: inherit; font-size: 14px; color: #334155; line-height: 1.65;
   transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
 }
 .opt-card:hover { border-color: #93c5fd; background: #fff; }
+.opt-card:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
 .opt-card.selected { border-color: #3b82f6; background: #eff6ff; color: #1e3a8a; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1); }
 .opt-key {
   flex: none; width: 26px; height: 26px; border-radius: 50%;
@@ -1404,7 +1479,10 @@ onBeforeUnmount(() => {
   background: #fff; border: 1.5px solid #cbd5e1; color: #475569; margin-top: 1px;
 }
 .opt-card.selected .opt-key { background: #2563eb; border-color: #2563eb; color: #fff; }
-.opt-text { min-width: 0; word-break: break-word; padding-top: 1px; }
+.opt-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+.opt-text { display: block; min-width: 0; word-break: break-word; padding-top: 1px; white-space: pre-wrap; }
+.opt-images { display: flex; flex-wrap: wrap; gap: 8px; }
+.opt-selected-mark { flex: none; font-size: 10.5px; color: #1d4ed8; background: #dbeafe; border-radius: 999px; padding: 1px 8px; margin-top: 2px; font-weight: 600; white-space: nowrap; }
 .subjective-box { display: flex; flex-direction: column; gap: 8px; }
 .subj-input {
   width: 100%; box-sizing: border-box; resize: vertical; min-height: 190px;
@@ -1502,7 +1580,10 @@ onBeforeUnmount(() => {
 .rv-score b { font-size: 14px; color: #b45309; }
 .rv-score.zero b { color: #dc2626; }
 .rv-score.full b { color: #15803d; }
-.rv-stem { font-size: 14.5px; font-weight: 600; color: #1e293b; line-height: 1.75; margin-bottom: 12px; word-break: break-word; }
+.rv-stem { font-size: 14.5px; font-weight: 600; color: #1e293b; line-height: 1.75; margin-bottom: 12px; word-break: break-word; white-space: pre-wrap; }
+.rv-images { display: flex; flex-wrap: wrap; gap: 8px; }
+.rv-stem-images { margin: -4px 0 12px; }
+.rv-exp-images { margin-top: 8px; }
 .rv-options { display: flex; flex-direction: column; gap: 7px; margin-bottom: 10px; }
 .rv-opt {
   display: flex; align-items: flex-start; gap: 9px; padding: 8px 11px;
@@ -1513,7 +1594,8 @@ onBeforeUnmount(() => {
   flex: none; width: 23px; height: 23px; border-radius: 50%; display: grid; place-items: center;
   font-size: 11.5px; font-weight: 700; background: #fff; border: 1px solid #cbd5e1; color: #64748b; margin-top: 1px;
 }
-.rv-opt-text { flex: 1; min-width: 0; word-break: break-word; }
+.rv-opt-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 7px; }
+.rv-opt-text { display: block; min-width: 0; word-break: break-word; white-space: pre-wrap; }
 .rv-opt.opt-correct { background: #f0fdf4; border-color: #86efac; color: #166534; }
 .rv-opt.opt-correct .rv-opt-key { background: #16a34a; border-color: #16a34a; color: #fff; }
 .rv-opt.opt-wrong { background: #fef2f2; border-color: #fca5a5; color: #991b1b; }
@@ -1585,6 +1667,13 @@ onBeforeUnmount(() => {
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 
 .busy-overlay { background: rgba(255, 255, 255, 0.86); z-index: 45; }
+
+/* 题目图片大图预览 */
+.preview-overlay { position: fixed; inset: 0; z-index: 120; background: rgba(15, 23, 42, 0.78); display: flex; align-items: center; justify-content: center; padding: 22px; }
+.preview-inner { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 94vw; max-height: 94vh; }
+.preview-inner > img { max-width: 90vw; max-height: 82vh; object-fit: contain; background: #fff; border-radius: 12px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4); }
+.preview-bar { display: flex; align-items: center; gap: 12px; font-size: 12px; color: #e2e8f0; max-width: 90vw; }
+.preview-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .busy-card { display: flex; align-items: center; gap: 14px; padding: 20px 24px; background: #fff; border: 1px solid #dbeafe; border-radius: 14px; box-shadow: 0 12px 34px rgba(15, 23, 42, 0.12); }
 .busy-card .spinner { width: 22px; height: 22px; border-width: 3px; }
 .busy-title { font-size: 14.5px; font-weight: 700; color: #1e293b; margin-bottom: 3px; }

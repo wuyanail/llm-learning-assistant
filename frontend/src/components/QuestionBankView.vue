@@ -2,9 +2,24 @@
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
   getQuestionBankStats, listQuestionBank, importQuestionBank, deleteQuestionBankSource,
+  createQuestionBankQuestion, updateQuestionBankQuestion, uploadQuestionBankImage, deleteQuestionBankImage,
 } from '../api'
 
 const LETTERS = ['A', 'B', 'C', 'D']
+const PART_OPTIONS = [
+  { code: 'ds', name: '数据结构' },
+  { code: 'co', name: '计算机组成原理' },
+  { code: 'os', name: '操作系统' },
+  { code: 'cn', name: '计算机网络' },
+]
+const IMAGE_TARGET_TABS = [
+  { key: 'stem', label: '题干' },
+  { key: 'option:A', label: '选项 A' },
+  { key: 'option:B', label: '选项 B' },
+  { key: 'option:C', label: '选项 C' },
+  { key: 'option:D', label: '选项 D' },
+  { key: 'explanation', label: '解析' },
+]
 
 // ------------------------------------------------------------ 基础状态
 const loading = ref(true)
@@ -48,6 +63,19 @@ const deleteTarget = ref(null)
 const deleting = ref(false)
 const toast = ref({ show: false, text: '', kind: 'ok' })
 let toastTimer = null
+
+// 手动新增/编辑题目
+const editModal = ref(null) // { mode:'create'|'edit', id, part_code, chapter_key, chapter_title, stem, options[4], answer, explanation }
+const editSaving = ref(false)
+const editError = ref('')
+
+// 图片附件管理（题干 / 选项 A-D / 解析，均可多张）
+const imageModal = ref(null) // { question }
+const imageTarget = ref('stem')
+const uploadingImages = ref(false)
+const imageError = ref('')
+const imageInput = ref(null)
+const previewImage = ref(null)
 
 const chapterOptions = computed(() =>
   (stats.value.chapters || []).filter((c) => !filters.part || c.part_code === filters.part),
@@ -232,6 +260,155 @@ function answerHas(q, letter) {
   return ans === letter
 }
 
+// ------------------------------------------------------------ 图片附件辅助
+function targetImages(q, target) {
+  return (q && q.images && q.images[target]) || []
+}
+
+function stemImages(q) {
+  return targetImages(q, 'stem')
+}
+
+function optionImages(q, letter) {
+  return targetImages(q, 'option:' + letter)
+}
+
+function explanationImages(q) {
+  return targetImages(q, 'explanation')
+}
+
+function imageCount(q) {
+  if (!q || !q.images) return 0
+  return Object.values(q.images).reduce((sum, arr) => sum + (arr ? arr.length : 0), 0)
+}
+
+function updateQuestionInList(q) {
+  if (!q) return
+  questions.value = questions.value.map((x) => (x.id === q.id ? q : x))
+  if (imageModal.value && imageModal.value.question && imageModal.value.question.id === q.id) {
+    imageModal.value = { question: q }
+  }
+}
+
+// ------------------------------------------------------------ 手动新增 / 编辑题目
+function openCreateQuestion() {
+  editError.value = ''
+  editModal.value = {
+    mode: 'create', id: '', part_code: filters.part || 'ds', chapter_key: '',
+    chapter_title: '', stem: '', options: ['', '', '', ''], answer: 'A', explanation: '',
+  }
+}
+
+function openEditQuestion(q) {
+  editError.value = ''
+  const opts = q.options || []
+  editModal.value = {
+    mode: 'edit', id: q.id, part_code: q.part_code,
+    chapter_key: q.chapter_key || '', chapter_title: q.chapter_title || '',
+    stem: q.stem || '', options: [0, 1, 2, 3].map((i) => opts[i] || ''),
+    answer: q.answer || 'A', explanation: q.explanation || '',
+  }
+}
+
+function closeEditModal() {
+  if (editSaving.value) return
+  editModal.value = null
+  editError.value = ''
+}
+
+async function saveQuestion() {
+  const m = editModal.value
+  if (!m || editSaving.value) return
+  editSaving.value = true
+  editError.value = ''
+  try {
+    if (m.mode === 'create') {
+      const r = await createQuestionBankQuestion({
+        part_code: m.part_code,
+        chapter_key: m.chapter_key || '1',
+        chapter_title: m.chapter_title || '',
+        stem: m.stem,
+        options: m.options,
+        answer: m.answer,
+        explanation: m.explanation,
+      })
+      const q = r.data.question
+      editModal.value = null
+      showToast('题目已保存，可继续为其上传题干/选项/解析图片')
+      await loadStats()
+      page.value = 1
+      await loadQuestions()
+      openImageModal(q)
+    } else {
+      const r = await updateQuestionBankQuestion(m.id, {
+        stem: m.stem, options: m.options, answer: m.answer, explanation: m.explanation,
+      })
+      const q = r.data.question
+      editModal.value = null
+      updateQuestionInList(q)
+      if (r.data.stats) stats.value = r.data.stats
+      if (r.data.sources) sources.value = r.data.sources
+      showToast('题目已更新')
+    }
+  } catch (e) {
+    editError.value = '保存失败：' + errMsg(e)
+  } finally {
+    editSaving.value = false
+  }
+}
+
+// ------------------------------------------------------------ 图片上传 / 删除 / 预览
+function openImageModal(q) {
+  imageModal.value = { question: q }
+  imageTarget.value = 'stem'
+  imageError.value = ''
+}
+
+function closeImageModal() {
+  if (uploadingImages.value) return
+  imageModal.value = null
+  imageError.value = ''
+}
+
+function triggerImagePick() {
+  if (uploadingImages.value || !imageModal.value) return
+  imageInput.value?.click()
+}
+
+async function onImagesSelected(event) {
+  const files = [...(event.target.files || [])]
+  event.target.value = ''
+  if (!files.length || !imageModal.value) return
+  const questionId = imageModal.value.question.id
+  uploadingImages.value = true
+  imageError.value = ''
+  try {
+    const r = await uploadQuestionBankImage(questionId, imageTarget.value, files)
+    updateQuestionInList(r.data.question)
+    if (r.data.stats) stats.value = r.data.stats
+    if (r.data.sources) sources.value = r.data.sources
+    showToast(`已上传 ${files.length} 张图片到「${IMAGE_TARGET_TABS.find((t) => t.key === imageTarget.value)?.label || imageTarget.value}」`)
+  } catch (e) {
+    imageError.value = '图片上传失败：' + errMsg(e)
+  } finally {
+    uploadingImages.value = false
+  }
+}
+
+async function removeAttachment(img) {
+  if (!img || uploadingImages.value) return
+  imageError.value = ''
+  try {
+    const r = await deleteQuestionBankImage(img.id)
+    updateQuestionInList(r.data.question)
+    if (r.data.stats) stats.value = r.data.stats
+    if (r.data.sources) sources.value = r.data.sources
+    showToast('已删除图片')
+  } catch (e) {
+    imageError.value = '删除图片失败：' + errMsg(e)
+  }
+}
+
 // ------------------------------------------------------------ 删除来源
 async function doDeleteSource() {
   const src = deleteTarget.value
@@ -305,7 +482,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="stat-card local">
           <span class="stat-ico">本</span>
-          <div><div class="stat-num">{{ stats.local_count }}</div><div class="stat-label">本地规则解析</div><div class="stat-sub">零 AI 调用完成</div></div>
+          <div><div class="stat-num">{{ stats.local_count }}</div><div class="stat-label">本地 / 手动整理</div><div class="stat-sub">零 AI 调用完成</div></div>
         </div>
         <div class="stat-card ai">
           <span class="stat-ico">AI</span>
@@ -448,13 +625,16 @@ onBeforeUnmount(() => {
             <h3>题目浏览</h3>
             <p>共找到 <b>{{ total }}</b> 题<span v-if="stats.needs_review > 0"> · 题库中 {{ stats.needs_review }} 题需人工核对</span></p>
           </div>
-          <div class="part-tabs">
-            <button class="part-tab" :class="{ active: filters.part === '' }" @click="changePart('')">全部 <b>{{ stats.total_questions }}</b></button>
-            <button
-              v-for="p in stats.parts" :key="p.part_code" class="part-tab"
-              :class="[{ active: filters.part === p.part_code }, 'pt-' + p.part_code]"
-              @click="changePart(p.part_code)"
-            >{{ p.part_name }} <b>{{ p.count }}</b></button>
+          <div class="browser-head-right">
+            <button class="btn small primary new-q-btn" @click="openCreateQuestion">＋ 新增题目</button>
+            <div class="part-tabs">
+              <button class="part-tab" :class="{ active: filters.part === '' }" @click="changePart('')">全部 <b>{{ stats.total_questions }}</b></button>
+              <button
+                v-for="p in stats.parts" :key="p.part_code" class="part-tab"
+                :class="[{ active: filters.part === p.part_code }, 'pt-' + p.part_code]"
+                @click="changePart(p.part_code)"
+              >{{ p.part_name }} <b>{{ p.count }}</b></button>
+            </div>
           </div>
         </div>
 
@@ -487,28 +667,48 @@ onBeforeUnmount(() => {
               <span class="q-spacer"></span>
               <span v-if="q.needs_review" class="q-flag warn">需人工核对</span>
               <span v-if="q.origin === 'ai'" class="q-flag ai">AI 整理</span>
+              <span v-else-if="q.origin === 'manual'" class="q-flag manual">手动添加/编辑</span>
               <span v-else class="q-flag local">本地解析</span>
             </div>
-            <div class="q-stem">{{ q.stem }}</div>
+            <div class="q-stem">{{ q.stem || '（题干为图片，请查看下方图片）' }}</div>
+            <div v-if="stemImages(q).length" class="q-images q-stem-images">
+              <div v-for="img in stemImages(q)" :key="img.id" class="q-img-card">
+                <img :src="img.url" :alt="img.original_name || '题干图片'" loading="lazy" @click="previewImage = img" />
+              </div>
+            </div>
             <div v-if="q.options && q.options.length" class="q-options">
               <div v-for="(opt, oi) in q.options" :key="oi" class="q-opt" :class="{ correct: answerHas(q, LETTERS[oi]) }">
                 <span class="q-opt-key">{{ LETTERS[oi] }}</span>
-                <span class="q-opt-text" :class="{ missing: !opt }">{{ opt || '（原题此处可能为图片/公式，PDF 文本层未能提取）' }}</span>
+                <div class="q-opt-body">
+                  <span v-if="opt || !optionImages(q, LETTERS[oi]).length" class="q-opt-text" :class="{ missing: !opt }">{{ opt || '（原题此处可能为图片/公式，PDF 文本层未能提取）' }}</span>
+                  <div v-if="optionImages(q, LETTERS[oi]).length" class="q-opt-images">
+                    <div v-for="img in optionImages(q, LETTERS[oi])" :key="img.id" class="q-img-card small">
+                      <img :src="img.url" :alt="img.original_name || ('选项' + LETTERS[oi] + '图片')" loading="lazy" @click="previewImage = img" />
+                    </div>
+                  </div>
+                </div>
                 <span v-if="answerHas(q, LETTERS[oi])" class="q-ans-flag">答案</span>
               </div>
             </div>
             <div v-else class="q-options-missing">
-              未能从 PDF 中提取选项内容（可能为图片或特殊版式）。可重新上传并启用「异常题允许 AI 批量整理」，或对照原始 PDF 人工补充。
+              未能从 PDF 中提取选项内容（可能为图片或特殊版式）。可重新上传并启用「异常题允许 AI 批量整理」，或点击「编辑 / 图片」人工补充。
             </div>
             <div class="q-answer-bar">
               <span class="q-answer">答案：<b>{{ q.answer || '未识别' }}</b></span>
               <span v-if="q.needs_review" class="q-review-note">建议对照原 PDF 核对</span>
               <span class="q-spacer"></span>
+              <button class="q-act" @click="openEditQuestion(q)">✎ 编辑</button>
+              <button class="q-act img" @click="openImageModal(q)">图片管理{{ imageCount(q) ? '（' + imageCount(q) + '）' : '' }}</button>
               <button class="q-toggle" @click="toggleExpanded(q.id)">{{ expanded[q.id] ? '收起解析 ▲' : '查看解析 ▼' }}</button>
             </div>
             <div v-if="expanded[q.id]" class="q-explanation">
               <div class="q-exp-title">解析</div>
-              <div class="q-exp-text">{{ q.explanation || '原解析册未提供该题的详细解析。' }}</div>
+              <div class="q-exp-text">{{ q.explanation || '原解析册未提供该题的详细解析，可上传解析图片或在编辑中补充。' }}</div>
+              <div v-if="explanationImages(q).length" class="q-images q-exp-images">
+                <div v-for="img in explanationImages(q)" :key="img.id" class="q-img-card">
+                  <img :src="img.url" :alt="img.original_name || '解析图片'" loading="lazy" @click="previewImage = img" />
+                </div>
+              </div>
             </div>
           </article>
 
@@ -538,6 +738,122 @@ onBeforeUnmount(() => {
         <div class="modal-actions">
           <button class="btn" :disabled="deleting" @click="deleteTarget = null">取消</button>
           <button class="btn danger-solid" :disabled="deleting" @click="doDeleteSource">{{ deleting ? '正在删除…' : '确定删除' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 新增 / 编辑题目 -->
+    <div v-if="editModal" class="qb-overlay" @click.self="closeEditModal">
+      <div class="qb-modal q-edit-modal">
+        <h3>{{ editModal.mode === 'create' ? '新增题目' : '编辑题目' }}</h3>
+        <p class="edit-modal-sub">
+          {{ editModal.mode === 'create' ? '可先填写题干、选项、答案与解析并保存；保存后会继续打开图片管理，可为题干、选项 A-D、解析上传一张或多张图片。' : '可修改题干、选项文字、答案与解析；图片请使用题卡上的「图片管理」添加或删除。' }}
+        </p>
+        <div v-if="editModal.mode === 'create'" class="edit-grid three">
+          <div class="edit-field">
+            <label>科目分类</label>
+            <select v-model="editModal.part_code" class="qb-select">
+              <option v-for="p in PART_OPTIONS" :key="p.code" :value="p.code">{{ p.name }}</option>
+            </select>
+          </div>
+          <div class="edit-field">
+            <label>章节编号（如 7 或 3、4）</label>
+            <input v-model="editModal.chapter_key" class="qb-input" type="text" maxlength="16" placeholder="如 7" />
+          </div>
+          <div class="edit-field">
+            <label>章节名称</label>
+            <input v-model="editModal.chapter_title" class="qb-input" type="text" maxlength="60" placeholder="如 查找" />
+          </div>
+        </div>
+        <div class="edit-field">
+          <label>题干 <small>如果题干为图片，可留空，保存后上传题干图片</small></label>
+          <textarea v-model="editModal.stem" class="edit-textarea" rows="3" placeholder="请输入题干…"></textarea>
+        </div>
+        <div class="edit-options">
+          <div v-for="(letter, oi) in LETTERS" :key="letter" class="edit-option-row">
+            <span class="edit-opt-key">{{ letter }}</span>
+            <textarea v-model="editModal.options[oi]" class="edit-textarea option" rows="2" :placeholder="`选项 ${letter} 的文字内容（若为图片选项可留空，保存后上传该选项图片）`"></textarea>
+          </div>
+        </div>
+        <div class="edit-grid two">
+          <div class="edit-field">
+            <label>正确答案</label>
+            <select v-model="editModal.answer" class="qb-select">
+              <option v-for="letter in LETTERS" :key="letter" :value="letter">{{ letter }}</option>
+            </select>
+          </div>
+        </div>
+        <div class="edit-field">
+          <label>解析 <small>可留空，保存后上传解析图片</small></label>
+          <textarea v-model="editModal.explanation" class="edit-textarea" rows="4" placeholder="请输入答案与详细解析…"></textarea>
+        </div>
+        <div v-if="editError" class="edit-error">{{ editError }}</div>
+        <div class="modal-actions">
+          <button class="btn" :disabled="editSaving" @click="closeEditModal">取消</button>
+          <button class="btn primary" :disabled="editSaving" @click="saveQuestion">{{ editSaving ? '正在保存…' : '保存题目' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 题目图片管理（多图上传） -->
+    <div v-if="imageModal" class="qb-overlay" @click.self="closeImageModal">
+      <div class="qb-modal q-image-modal">
+        <div class="image-modal-head">
+          <div>
+            <h3>题目图片管理</h3>
+            <p class="image-modal-sub">
+              {{ imageModal.question.part_name }} · 第 {{ imageModal.question.chapter_key }} 章 {{ imageModal.question.chapter_title }} · #{{ imageModal.question.number }}
+            </p>
+          </div>
+          <button class="modal-x" :disabled="uploadingImages" @click="closeImageModal">✕</button>
+        </div>
+        <div class="image-target-tabs">
+          <button
+            v-for="t in IMAGE_TARGET_TABS" :key="t.key" type="button" class="img-target-tab"
+            :class="{ active: imageTarget === t.key }" @click="imageTarget = t.key"
+          >
+            {{ t.label }}
+            <span v-if="targetImages(imageModal.question, t.key).length" class="cnt">{{ targetImages(imageModal.question, t.key).length }}</span>
+          </button>
+        </div>
+        <div class="image-upload-box">
+          <div class="image-upload-hint">
+            当前为「{{ IMAGE_TARGET_TABS.find(t => t.key === imageTarget)?.label }}」上传图片：支持 PNG / JPG / WEBP / GIF / BMP，单张不超过 8MB，可一次选择多张；每个位置最多 10 张。
+          </div>
+          <input ref="imageInput" class="file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" multiple @change="onImagesSelected" />
+          <button class="btn primary" :disabled="uploadingImages" @click="triggerImagePick">
+            <span v-if="uploadingImages" class="spinner small"></span>{{ uploadingImages ? '正在上传…' : '＋ 选择图片上传（可多选）' }}
+          </button>
+        </div>
+        <div v-if="imageError" class="edit-error">{{ imageError }}</div>
+        <div v-if="targetImages(imageModal.question, imageTarget).length" class="image-manage-grid">
+          <div v-for="img in targetImages(imageModal.question, imageTarget)" :key="img.id" class="image-manage-item">
+            <img :src="img.url" :alt="img.original_name || '题目图片'" @click="previewImage = img" />
+            <div class="image-manage-meta">
+              <span class="image-name" :title="img.original_name">{{ img.original_name || '图片' }}</span>
+              <button class="image-del" :disabled="uploadingImages" title="删除这张图片" @click="removeAttachment(img)">删除</button>
+            </div>
+          </div>
+        </div>
+        <div v-else class="image-empty">
+          当前「{{ IMAGE_TARGET_TABS.find(t => t.key === imageTarget)?.label }}」还没有图片。可点击上方按钮上传图片（例如把原 PDF 中的题干图、选项图或解析图拍照/截图补充进来）。
+        </div>
+        <div class="image-modal-tip">
+          已为这道题上传 {{ imageCount(imageModal.question) }} 张图片。保存在题库中的数据包含图片引用，模拟考试抽到本题时会自动展示；带图片的题目在答题页与成绩解析页均可查看、放大。
+        </div>
+        <div class="modal-actions">
+          <button class="btn" :disabled="uploadingImages" @click="closeImageModal">完成</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 图片预览 -->
+    <div v-if="previewImage" class="preview-overlay" @click="previewImage = null">
+      <div class="preview-inner" @click.stop>
+        <img :src="previewImage.url" :alt="previewImage.original_name || '图片预览'" />
+        <div class="preview-bar">
+          <span>{{ previewImage.original_name || '图片预览' }}</span>
+          <button class="btn small" @click="previewImage = null">关闭</button>
         </div>
       </div>
     </div>
@@ -748,13 +1064,21 @@ onBeforeUnmount(() => {
 .q-flag { font-size: 10.5px; padding: 1px 7px; border-radius: 999px; white-space: nowrap; font-weight: 500; }
 .q-flag.local { color: #047857; background: #ecfdf5; }
 .q-flag.ai { color: #6d28d9; background: #f5f3ff; }
+.q-flag.manual { color: #1d4ed8; background: #eff6ff; }
 .q-flag.warn { color: #b45309; background: #fffbeb; border: 1px solid #fde68a; }
+.browser-head-right { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
 .q-stem { font-size: 13.5px; font-weight: 600; color: #1e293b; line-height: 1.78; white-space: pre-wrap; word-break: break-word; margin-bottom: 9px; }
+.q-images { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 9px; }
+.q-img-card { position: relative; display: inline-flex; border: 1px solid #dbe4ee; border-radius: 10px; overflow: hidden; background: #fff; cursor: zoom-in; }
+.q-img-card img { display: block; max-width: 260px; max-height: 190px; object-fit: contain; background: #fff; }
+.q-img-card.small img { max-width: 190px; max-height: 140px; }
 .q-options { display: flex; flex-direction: column; gap: 5px; }
 .q-opt { display: flex; align-items: flex-start; gap: 8px; padding: 6px 9px; border: 1px solid #e8edf4; border-radius: 8px; background: #fafbfc; font-size: 12.5px; color: #475569; line-height: 1.7; }
 .q-opt-key { flex: none; width: 21px; height: 21px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 700; background: #fff; border: 1px solid #cbd5e1; color: #64748b; margin-top: 1px; }
-.q-opt-text { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; }
+.q-opt-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+.q-opt-text { display: block; min-width: 0; white-space: pre-wrap; word-break: break-word; }
 .q-opt-text.missing { color: #b45309; font-style: italic; }
+.q-opt-images { display: flex; flex-wrap: wrap; gap: 6px; }
 .q-opt.correct { background: #f0fdf4; border-color: #86efac; color: #166534; }
 .q-opt.correct .q-opt-key { background: #16a34a; border-color: #16a34a; color: #fff; }
 .q-opt.correct .q-opt-text.missing { color: #166534; }
@@ -766,9 +1090,14 @@ onBeforeUnmount(() => {
 .q-review-note { font-size: 11px; color: #b45309; }
 .q-toggle { border: 1px solid #dbeafe; background: #eff6ff; color: #1d4ed8; border-radius: 7px; padding: 3px 10px; font-size: 12px; cursor: pointer; font-family: inherit; }
 .q-toggle:hover { background: #dbeafe; }
+.q-act { border: 1px solid #e2e8f0; background: #fff; color: #475569; border-radius: 7px; padding: 3px 10px; font-size: 12px; cursor: pointer; font-family: inherit; white-space: nowrap; }
+.q-act:hover { border-color: #93c5fd; color: #1d4ed8; background: #f8fbff; }
+.q-act.img { color: #0f766e; border-color: #99f6e4; background: #f0fdfa; }
+.q-act.img:hover { background: #ccfbf1; color: #0f766e; }
 .q-explanation { margin-top: 9px; padding: 10px 12px; background: #f8fafc; border: 1px solid #e8edf4; border-radius: 9px; }
 .q-exp-title { font-size: 11.5px; font-weight: 700; color: #1d4ed8; margin-bottom: 4px; }
 .q-exp-text { font-size: 12.5px; color: #475569; line-height: 1.85; white-space: pre-wrap; word-break: break-word; }
+.q-exp-images { margin-top: 9px; margin-bottom: 0; }
 .pager { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 7px; padding-top: 12px; }
 .pager-info { font-size: 12px; color: #64748b; margin: 0 6px; }
 .pager-info b { color: #1d4ed8; }
@@ -787,6 +1116,61 @@ onBeforeUnmount(() => {
 .qb-modal p b { color: #1e293b; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 
+/* 新增/编辑题目弹窗 */
+.q-edit-modal { width: 700px; max-height: 92%; overflow-y: auto; }
+.edit-modal-sub { font-size: 12px; color: #64748b; line-height: 1.7; margin-bottom: 12px; }
+.edit-grid { display: grid; gap: 10px; margin-bottom: 10px; }
+.edit-grid.three { grid-template-columns: 1fr 1fr 1.4fr; }
+.edit-grid.two { grid-template-columns: 1fr 1fr; }
+.edit-field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 10px; min-width: 0; }
+.edit-grid .edit-field { margin-bottom: 0; }
+.edit-field > label { font-size: 12px; font-weight: 600; color: #475569; }
+.edit-field > label small { font-weight: 400; color: #94a3b8; margin-left: 4px; }
+.edit-textarea {
+  width: 100%; box-sizing: border-box; resize: vertical; padding: 8px 10px;
+  border: 1px solid #dbe0e7; border-radius: 9px; background: #fafbfc;
+  font: inherit; font-size: 12.5px; line-height: 1.7; color: #1f2329; outline: none;
+}
+.edit-textarea:focus { border-color: #60a5fa; background: #fff; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1); }
+.edit-options { display: flex; flex-direction: column; gap: 7px; margin-bottom: 10px; }
+.edit-option-row { display: flex; align-items: flex-start; gap: 8px; }
+.edit-opt-key { flex: none; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: #eff6ff; color: #1d4ed8; font-size: 12px; font-weight: 700; margin-top: 6px; }
+.edit-textarea.option { min-height: 46px; }
+.edit-error { margin-top: 8px; padding: 8px 10px; font-size: 12px; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; line-height: 1.6; }
+
+/* 图片管理弹窗 */
+.q-image-modal { width: 780px; max-height: 92%; overflow-y: auto; }
+.modal-x { flex: none; border: 0; background: #f1f5f9; color: #64748b; width: 28px; height: 28px; border-radius: 8px; cursor: pointer; font-size: 13px; }
+.modal-x:hover { background: #e2e8f0; color: #334155; }
+.image-modal-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.image-modal-head h3 { margin-bottom: 3px; }
+.image-modal-sub { margin: 0; font-size: 12px; color: #64748b; }
+.image-target-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 10px; }
+.img-target-tab { height: 31px; padding: 0 11px; border: 1px solid #dbe0e7; border-radius: 999px; background: #fff; color: #475569; font-size: 12px; cursor: pointer; font-family: inherit; display: inline-flex; align-items: center; gap: 5px; }
+.img-target-tab:hover { border-color: #5eead4; color: #0f766e; }
+.img-target-tab.active { background: #0d9488; border-color: #0d9488; color: #fff; font-weight: 600; }
+.img-target-tab .cnt { font-size: 10.5px; background: rgba(15, 23, 42, 0.08); border-radius: 999px; padding: 0 6px; line-height: 1.5; }
+.img-target-tab.active .cnt { background: rgba(255, 255, 255, 0.24); }
+.image-upload-box { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: space-between; padding: 10px 12px; background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 11px; }
+.image-upload-hint { flex: 1; min-width: 240px; font-size: 11.5px; color: #0f766e; line-height: 1.65; }
+.image-manage-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; margin-top: 12px; }
+.image-manage-item { border: 1px solid #e6eaf1; border-radius: 11px; overflow: hidden; background: #fafbfc; }
+.image-manage-item > img { display: block; width: 100%; height: 140px; object-fit: contain; background: #fff; cursor: zoom-in; border-bottom: 1px solid #eef2f6; }
+.image-manage-meta { display: flex; align-items: center; gap: 6px; padding: 6px 7px; }
+.image-name { flex: 1; min-width: 0; font-size: 10.5px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.image-del { flex: none; border: 1px solid #fecaca; background: #fff; color: #b91c1c; border-radius: 6px; font-size: 11px; padding: 2px 7px; cursor: pointer; font-family: inherit; }
+.image-del:hover { background: #fef2f2; }
+.image-del:disabled { opacity: 0.5; cursor: not-allowed; }
+.image-empty { margin-top: 12px; padding: 22px 14px; text-align: center; font-size: 12.5px; color: #94a3b8; line-height: 1.75; border: 1px dashed #dbe0e7; border-radius: 11px; background: #fbfcfd; }
+.image-modal-tip { margin-top: 10px; font-size: 11.5px; color: #64748b; line-height: 1.7; }
+
+/* 图片大图预览 */
+.preview-overlay { position: fixed; inset: 0; z-index: 120; background: rgba(15, 23, 42, 0.78); display: flex; align-items: center; justify-content: center; padding: 22px; }
+.preview-inner { display: flex; flex-direction: column; align-items: center; gap: 10px; max-width: 94vw; max-height: 94vh; }
+.preview-inner img { max-width: 90vw; max-height: 82vh; object-fit: contain; background: #fff; border-radius: 12px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4); }
+.preview-bar { display: flex; align-items: center; gap: 12px; font-size: 12px; color: #e2e8f0; max-width: 90vw; }
+.preview-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 @media (max-width: 1180px) {
   .stat-grid { grid-template-columns: repeat(3, 1fr); }
   .top-grid { grid-template-columns: 1fr; }
@@ -798,5 +1182,8 @@ onBeforeUnmount(() => {
   .file-grid { grid-template-columns: 1fr; }
   .browser-card, .upload-card { padding: 14px 13px; }
   .q-card { padding: 11px 12px 10px; }
+  .browser-head-right { align-items: flex-start; }
+  .edit-grid.three, .edit-grid.two { grid-template-columns: 1fr; }
+  .q-edit-modal, .q-image-modal { padding: 16px 14px; }
 }
 </style>

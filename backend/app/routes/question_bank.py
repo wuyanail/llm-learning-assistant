@@ -7,16 +7,54 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
 
 from app.config import get_settings
-from app.question_bank_store import get_question_bank_store
+from app.question_bank_store import IMAGE_TARGETS, get_question_bank_store
 from app.question_importer import import_question_pair
 
 router = APIRouter()
 
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_IMAGES_PER_TARGET = 10
+MAX_IMAGES_PER_QUESTION = 30
+
+
+class QuestionContentRequest(BaseModel):
+    stem: str = ""
+    options: list[str] = []
+    answer: str = "A"
+    explanation: str = ""
+
+
+class CreateQuestionRequest(QuestionContentRequest):
+    part_code: str
+    chapter_key: str = "1"
+    chapter_title: str = ""
+
 
 def _uploads_dir() -> Path:
     return get_settings().data_dir / "uploads" / "question_bank"
+
+
+def _images_dir() -> Path:
+    return _uploads_dir() / "images"
+
+
+def _detect_image(data: bytes) -> tuple[str, str] | None:
+    """按文件魔数识别图片类型，返回 (扩展名, MIME)。"""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png", "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg", "image/jpeg"
+    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+        return ".gif", "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    if data.startswith(b"BM"):
+        return ".bmp", "image/bmp"
+    return None
 
 
 def _safe_filename(name: str) -> str:
@@ -74,6 +112,122 @@ def question_bank_question_detail(question_id: str) -> dict:
     if not q:
         raise HTTPException(status_code=404, detail="题目不存在")
     return {"question": q}
+
+
+@router.post("/question-bank/questions")
+def question_bank_create_question(req: CreateQuestionRequest) -> dict:
+    """手动新增一道题目（可先保存文字，再上传题干/选项/解析图片）。"""
+    store = get_question_bank_store()
+    try:
+        q = store.create_manual_question(req.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"question": q, "stats": store.get_stats(), "sources": store.list_sources()}
+
+
+@router.put("/question-bank/questions/{question_id}")
+def question_bank_update_question(question_id: str, req: QuestionContentRequest) -> dict:
+    """编辑已有题目内容（题干、选项文字、答案、解析）；图片通过独立附件接口管理。"""
+    store = get_question_bank_store()
+    try:
+        q = store.update_question_content(question_id, req.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not q:
+        raise HTTPException(status_code=404, detail="题目不存在")
+    return {"question": q, "stats": store.get_stats(), "sources": store.list_sources()}
+
+
+@router.post("/question-bank/questions/{question_id}/images")
+def question_bank_upload_images(
+    question_id: str,
+    target: str = Form("stem"),
+    files: list[UploadFile] = File(...),
+) -> dict:
+    """给题目的题干 / 选项 A-D / 解析上传图片附件（支持一次多张）。"""
+    store = get_question_bank_store()
+    q = store.get_question(question_id)
+    if not q:
+        raise HTTPException(status_code=404, detail="题目不存在")
+    if target not in IMAGE_TARGETS:
+        raise HTTPException(status_code=400, detail="图片归属位置无效（仅支持 stem / option:A-D / explanation）")
+    if not files:
+        raise HTTPException(status_code=400, detail="请选择至少一张图片")
+    existing = store.get_question_images_grouped(question_id)
+    total_existing = sum(len(v) for v in existing.values())
+    target_existing = len(existing.get(target, []))
+    if total_existing + len(files) > MAX_IMAGES_PER_QUESTION:
+        raise HTTPException(status_code=400, detail=f"单题图片总数不能超过 {MAX_IMAGES_PER_QUESTION} 张")
+    if target_existing + len(files) > MAX_IMAGES_PER_TARGET:
+        raise HTTPException(status_code=400, detail=f"同一位置最多上传 {MAX_IMAGES_PER_TARGET} 张图片")
+
+    prepared = []
+    for f in files:
+        data = f.file.read()
+        if not data:
+            raise HTTPException(status_code=400, detail=f"图片 {f.filename or ''} 为空")
+        if len(data) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=400, detail=f"图片 {f.filename or ''} 超过 8MB 限制")
+        detected = _detect_image(data)
+        if not detected:
+            raise HTTPException(status_code=400, detail=f"文件 {f.filename or ''} 不是支持的图片格式（PNG/JPG/WEBP/GIF/BMP）")
+        ext, mime = detected
+        original = _safe_filename(f.filename or f"image{ext}")
+        prepared.append((original, data, ext, mime))
+
+    images_dir = _images_dir()
+    images_dir.mkdir(parents=True, exist_ok=True)
+    saved_paths: list[Path] = []
+    uploaded: list[dict] = []
+    try:
+        for original, data, ext, mime in prepared:
+            stored_name = f"{uuid.uuid4().hex}{ext}"
+            path = images_dir / stored_name
+            path.write_bytes(data)
+            saved_paths.append(path)
+            img = store.add_image(question_id, target, stored_name, original, mime, len(data))
+            if img:
+                uploaded.append(img)
+    except Exception as e:
+        for p in saved_paths:
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise HTTPException(status_code=500, detail=f"保存图片失败：{e}") from e
+    updated = store.get_question(question_id)
+    return {"uploaded": uploaded, "question": updated, "images": updated.get("images", {}) if updated else {}, "stats": store.get_stats(), "sources": store.list_sources()}
+
+
+@router.get("/question-bank/images/{image_id}")
+def question_bank_get_image(image_id: str):
+    store = get_question_bank_store()
+    row = store.get_image(image_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="图片不存在")
+    images_dir = _images_dir().resolve()
+    path = (images_dir / row["stored_name"]).resolve()
+    if images_dir not in path.parents or not path.is_file():
+        raise HTTPException(status_code=404, detail="图片文件不存在")
+    return FileResponse(str(path), media_type=row.get("mime_type") or "application/octet-stream")
+
+
+@router.delete("/question-bank/images/{image_id}")
+def question_bank_delete_image(image_id: str) -> dict:
+    store = get_question_bank_store()
+    row = store.get_image(image_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="图片不存在")
+    question_id = row["question_id"]
+    store.delete_image(image_id)
+    try:
+        images_dir = _images_dir().resolve()
+        path = (images_dir / row["stored_name"]).resolve()
+        if images_dir in path.parents and path.is_file():
+            path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return {"deleted": image_id, "question": store.get_question(question_id), "stats": store.get_stats(), "sources": store.list_sources()}
 
 
 @router.post("/question-bank/import")
@@ -151,6 +305,7 @@ def question_bank_import(
 @router.delete("/question-bank/sources/{source_id}")
 def question_bank_delete_source(source_id: str) -> dict:
     store = get_question_bank_store()
+    image_files = store.list_source_image_files(source_id)
     source = store.delete_source(source_id)
     if not source:
         raise HTTPException(status_code=404, detail="来源试卷不存在")
@@ -163,6 +318,14 @@ def question_bank_delete_source(source_id: str) -> dict:
         try:
             p = Path(raw).resolve()
             if uploads in p.parents and p.is_file():
+                p.unlink()
+        except Exception:
+            pass
+    images_dir = _images_dir().resolve()
+    for name in image_files:
+        try:
+            p = (images_dir / name).resolve()
+            if images_dir in p.parents and p.is_file():
                 p.unlink()
         except Exception:
             pass

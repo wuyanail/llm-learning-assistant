@@ -63,6 +63,15 @@ export const importQuestionBank = (formData) =>
   http.post('/api/question-bank/import', formData, { timeout: 600000 })
 export const deleteQuestionBankSource = (sourceId) =>
   http.delete(`/api/question-bank/sources/${sourceId}`)
+export const createQuestionBankQuestion = (payload) => http.post('/api/question-bank/questions', payload)
+export const updateQuestionBankQuestion = (id, payload) => http.put(`/api/question-bank/questions/${id}`, payload)
+export const uploadQuestionBankImage = (questionId, target, files) => {
+  const form = new FormData()
+  form.append('target', target)
+  files.forEach((file) => form.append('files', file))
+  return http.post(`/api/question-bank/questions/${questionId}/images`, form, { timeout: 120000 })
+}
+export const deleteQuestionBankImage = (imageId) => http.delete(`/api/question-bank/images/${imageId}`)
 
 /**
  * 流式问答：通过 fetch + ReadableStream 读取后端 SSE。
