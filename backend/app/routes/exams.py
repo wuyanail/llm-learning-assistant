@@ -14,21 +14,26 @@ from app.exam_generator import (
     EXAM_DIFFICULTIES,
     duration_config,
     exam_options_config,
+    generate_bank_exam_questions,
     generate_exam_questions,
 )
 from app.exam_store import get_exam_store
 from app.graph_store import get_graph_store
+from app.question_bank_store import get_question_bank_store
 
 router = APIRouter()
 
 
 # ------------------------------------------------------------------ 请求模型
 class GenerateExamRequest(BaseModel):
-    scope: str = "directory"  # manual | directory | global
+    scope: str = "directory"  # manual | directory | global | bank_random | bank_category
     difficulty: str = "medium"  # easy | medium | hard
     duration_minutes: int = 60
     directory_id: str | None = None
     knowledge_point_ids: list[str] | None = None
+    # 题目仓库组卷（scope 为 bank_random / bank_category 时使用）
+    bank_part_code: str | None = None  # 科目分类：ds / co / os / cn
+    bank_chapter: str | None = None  # 可选：具体章节，如 ds:7；留空表示整个科目分类
 
 
 class AnswersRequest(BaseModel):
@@ -176,7 +181,7 @@ def _build_topics(req: GenerateExamRequest) -> tuple[list[dict], str, str | None
             raise HTTPException(status_code=400, detail="知识图谱为空，请先在「知识图谱」页生成知识点")
         return topics, f"全局知识点（{len(dirs)}个目录）", None
 
-    raise HTTPException(status_code=400, detail="不支持的出题范围（仅支持 manual / directory / global）")
+    raise HTTPException(status_code=400, detail="不支持的出题范围（仅支持 manual / directory / global / bank_random / bank_category）")
 
 
 # ------------------------------------------------------------------ 配置与历史
@@ -205,6 +210,8 @@ def get_exam_options() -> dict:
     ]
     cfg["knowledge_points"] = knowledge_points
     cfg["total_nodes"] = len(knowledge_points)
+    # 题目仓库中可用于自动判分选择题组卷的题量统计（按科目/章节）
+    cfg["bank"] = get_question_bank_store().bank_exam_pool_stats()
     return cfg
 
 
@@ -222,13 +229,45 @@ def generate_exam(req: GenerateExamRequest) -> dict:
     if req.difficulty not in EXAM_DIFFICULTIES:
         raise HTTPException(status_code=400, detail="不支持的难度（仅支持 easy / medium / hard）")
 
-    topics, scope_label, directory_id = _build_topics(req)
     difficulty_label = EXAM_DIFFICULTIES[req.difficulty]["label"]
 
-    try:
-        generated = generate_exam_questions(topics, req.difficulty, req.duration_minutes, get_settings())
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+    if req.scope in ("bank_random", "bank_category"):
+        # 题目仓库组卷：随机/按分类抽取选择题；主观题按相同范围与难度生成，保持 6:4 配比
+        bank_store = get_question_bank_store()
+        bank_stats = bank_store.bank_exam_pool_stats()
+        part_code: str | None = None
+        chapter_uid: str | None = None
+        if req.scope == "bank_random":
+            scope_label = f"题库随机抽题（{bank_stats['total']}题可抽）"
+            if bank_stats["total"] == 0:
+                raise HTTPException(status_code=400, detail="题目仓库中还没有可用于组卷的选择题，请先在「题库」页上传导入")
+        else:
+            if not req.bank_part_code:
+                raise HTTPException(status_code=400, detail="请选择题库分类（科目）")
+            part = next((p for p in bank_stats["parts"] if p["part_code"] == req.bank_part_code), None)
+            if not part:
+                raise HTTPException(status_code=400, detail="所选题库分类不存在或暂无可用于组卷的选择题")
+            part_code = part["part_code"]
+            label = part["part_name"]
+            if req.bank_chapter:
+                ch = next((c for c in part["chapters"] if c["chapter_uid"] == req.bank_chapter), None)
+                if not ch:
+                    raise HTTPException(status_code=400, detail="所选章节不存在或不属于该题库分类")
+                chapter_uid = ch["chapter_uid"]
+                label = f"{part['part_name']} · 第{ch['chapter_key']}章 {ch['chapter_title']}"
+            scope_label = f"题库分类：{label}"
+        pool = bank_store.get_exam_eligible_questions(part_code=part_code, chapter_uid=chapter_uid)
+        try:
+            generated = generate_bank_exam_questions(pool, req.difficulty, req.duration_minutes, get_settings())
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        directory_id = None
+    else:
+        topics, scope_label, directory_id = _build_topics(req)
+        try:
+            generated = generate_exam_questions(topics, req.difficulty, req.duration_minutes, get_settings())
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
     title = f"{scope_label} · {difficulty_label} · {conf['label']}模拟卷"
     paper = {

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import re
+from collections import OrderedDict
 from typing import Any
 
 from app.config import Settings, get_settings
@@ -609,4 +611,140 @@ def generate_exam_questions(
         "subjective_score": SUBJECTIVE_SCORE,
         "mode": mode,
         "llm_used": llm_total,
+    }
+
+
+# ------------------------------------------------------------------ 题目仓库抽题组卷
+def _bank_topics_from_chosen(chosen: list[dict]) -> list[dict]:
+    """根据从题库抽中的选择题，按章节汇总为生成主观题所用的知识点上下文。"""
+    groups: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+    for item in chosen:
+        uid = item.get("chapter_uid") or "bank"
+        if uid not in groups:
+            groups[uid] = {
+                "id": uid,
+                "name": f"{item.get('part_name') or '题库'} 第{item.get('chapter_key') or ''}章 {item.get('chapter_title') or ''}".strip(),
+                "category": "题库章节",
+                "directory_name": "题目仓库",
+                "relations": [],
+                "items": [],
+            }
+        groups[uid]["items"].append(item)
+    topics: list[dict] = []
+    for g in groups.values():
+        snippets = []
+        for it in g["items"][:3]:
+            stem = _clip(_norm_text(it.get("stem")), 70)
+            exp = _clip(_norm_text(it.get("explanation")), 110)
+            snippets.append(f"题目涉及：{stem}；解析要点：{exp}")
+        topics.append(
+            {
+                "id": g["id"],
+                "name": g["name"],
+                "description": _clip("；".join(snippets), 420),
+                "category": g["category"],
+                "directory_name": g["directory_name"],
+                "relations": [],
+            }
+        )
+    return topics
+
+
+def bank_choice_to_exam_question(item: dict) -> dict:
+    """把题目仓库的一道可用单选题转换为模拟考试选择题结构。"""
+    options = list(item.get("options") or [])
+    answer = str(item.get("answer") or "").strip().upper()
+    if len(options) != 4 or any(not str(o).strip() for o in options) or answer not in ("A", "B", "C", "D"):
+        raise ValueError("题库题目不是可自动判分的四选一单选题")
+    chapter_label = f"{item.get('part_name') or '题库'} · 第 {item.get('chapter_key') or ''} 章 {item.get('chapter_title') or ''}".strip()
+    return {
+        "type": "choice",
+        "stem": item["stem"],
+        "options": [str(o).strip() for o in options],
+        "answer": answer,
+        "explanation": item.get("explanation") or "",
+        "knowledge_point_id": f"bank:{item.get('id')}",
+        "knowledge_point_name": chapter_label,
+        "bank_question_id": item.get("id"),
+        "bank_origin": item.get("origin") or "local",
+    }
+
+
+def generate_bank_exam_questions(
+    bank_questions: list[dict],
+    difficulty: str,
+    duration_minutes: int,
+    settings: Settings | None = None,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """题目仓库组卷：随机抽取选择题 + 按同范围/难度生成主观题（保持 6:4 配比）。
+
+    bank_questions 为已过滤的可自动判分题库单选题；返回结构与 generate_exam_questions 一致。
+    """
+    s = settings or get_settings()
+    conf = duration_config(duration_minutes)
+    if not conf:
+        raise ValueError("不支持的考试时长（仅支持 30 / 60 / 120 / 180 分钟）")
+    if difficulty not in EXAM_DIFFICULTIES:
+        raise ValueError("不支持的难度（仅支持 easy / medium / hard）")
+    need_choice, need_subjective = conf["choice"], conf["subjective"]
+    if len(bank_questions) < need_choice:
+        raise ValueError(f"题库当前范围内只有 {len(bank_questions)} 道可用选择题，不足本卷所需 {need_choice} 道，请扩大分类范围、缩短时长或先导入更多题库题目")
+
+    chooser = rng or random.SystemRandom()
+    chosen = chooser.sample(bank_questions, need_choice)
+    choice_list: list[dict] = []
+    for item in chosen:
+        q = bank_choice_to_exam_question(item)
+        q["origin"] = "bank"
+        choice_list.append(q)
+
+    # 主观题：以抽中的题库选择题所属章节/解析要点为范围，按难度由 AI 生成；无接口或不足时模板兜底
+    topics = _bank_topics_from_chosen(chosen)
+    seen: set[str] = set()
+    subj_llm: list[dict] = []
+    if llm_enabled(s):
+        subj_llm, _ok = _collect_llm_questions("subjective", topics, difficulty, need_subjective, s, seen)
+    llm_subj_used = len(subj_llm[:need_subjective])
+    subj_list = list(subj_llm[:need_subjective])
+    while len(subj_list) < need_subjective:
+        topic = topics[(len(subj_list) - llm_subj_used) % len(topics)]
+        subj_list.append(_template_subjective(topic, difficulty, len(subj_list)))
+    subj_list = subj_list[:need_subjective]
+
+    if llm_subj_used == need_subjective:
+        mode = "bank_ai"
+    elif llm_subj_used > 0:
+        mode = "bank_mixed"
+    else:
+        mode = "bank_template"
+
+    questions: list[dict] = []
+    for i, q in enumerate(choice_list, 1):
+        q = dict(q)
+        q["id"] = f"q{i}"
+        q["index"] = i
+        q["score"] = CHOICE_SCORE
+        questions.append(q)
+    offset = len(choice_list)
+    for j, q in enumerate(subj_list, 1):
+        q = dict(q)
+        q["id"] = f"q{offset + j}"
+        q["index"] = offset + j
+        q["score"] = SUBJECTIVE_SCORE
+        q["origin"] = "llm" if j <= llm_subj_used else "template"
+        questions.append(q)
+
+    total_score = need_choice * CHOICE_SCORE + need_subjective * SUBJECTIVE_SCORE
+    return {
+        "questions": questions,
+        "choice_count": need_choice,
+        "subjective_count": need_subjective,
+        "total_questions": need_choice + need_subjective,
+        "total_score": total_score,
+        "choice_score": CHOICE_SCORE,
+        "subjective_score": SUBJECTIVE_SCORE,
+        "mode": mode,
+        "bank_choice_used": need_choice,
+        "llm_subjective_used": llm_subj_used,
     }

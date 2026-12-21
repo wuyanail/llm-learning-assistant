@@ -102,21 +102,29 @@ def grade_subjective_fallback(q: dict, answer: Any) -> dict:
     coverages = [_coverage(kp, ans_clean) for kp in key_points if _clean_for_sim(kp)]
     avg_cov = sum(coverages) / len(coverages) if coverages else 0.0
     ref = q.get("reference_answer") or ""
-    seq_ratio = difflib.SequenceMatcher(None, ans_clean, _clean_for_sim(ref)).ratio() if ans_clean else 0.0
+    ref_clean = _clean_for_sim(ref)
+    seq_ratio = difflib.SequenceMatcher(None, ans_clean, ref_clean).ratio() if ans_clean and ref_clean else 0.0
+    # 作答完整覆盖参考答案（或几乎逐字复述参考答案）时直接给满分，避免模板参考答案截断导致误扣
+    ref_full_match = bool(
+        ref_clean
+        and len(ans_clean) >= max(6, int(len(ref_clean) * 0.9))
+        and (ans_clean == ref_clean or ref_clean in ans_clean or ans_clean in ref_clean)
+    )
     if len(ans_clean) < 6:
         raw = 0.85 * avg_cov * 0.5 + 0.15 * min(1.0, seq_ratio * 2)
     else:
         raw = 0.85 * avg_cov + 0.15 * min(1.0, seq_ratio * 2.0)
-    if avg_cov >= 0.9 and len(ans_clean) >= 8:
+    if ref_full_match or (avg_cov >= 0.9 and len(ans_clean) >= 8):
         score = max_score
+        feedback = "离线关键词评阅：作答完整覆盖了参考答案的核心内容，给满分。可继续对照解析梳理表述与细节。"
     else:
         score = round(max_score * max(0.0, min(1.0, raw)) * 2) / 2
+        feedback = (
+            f"离线关键词评阅：评分要点平均覆盖率约 {int(round(avg_cov * 100))}%，"
+            f"与参考答案相近度约 {int(round(seq_ratio * 100))}%。"
+            "建议对照参考答案与评分要点补充遗漏的关键内容，使表达更贴合课程资料。"
+        )
     score = max(0.0, min(float(max_score), score))
-    feedback = (
-        f"离线关键词评阅：评分要点平均覆盖率约 {int(round(avg_cov * 100))}%，"
-        f"与参考答案相近度约 {int(round(seq_ratio * 100))}%。"
-        "建议对照参考答案与评分要点补充遗漏的关键内容，使表达更贴合课程资料。"
-    )
     return {
         "user_answer": ans,
         "score_awarded": _clean_score(score),

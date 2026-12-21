@@ -32,6 +32,8 @@ class QuestionBankStore:
         conn = sqlite3.connect(str(self.db_path))
         conn.row_factory = sqlite3.Row
         try:
+            # 排序/连接所需的临时 B-Tree 放内存，避免后台进程临时目录不可用时无法打开数据库
+            conn.execute("PRAGMA temp_store = MEMORY")
             yield conn
             conn.commit()
         except Exception:
@@ -273,6 +275,76 @@ class QuestionBankStore:
             "page_size": page_size,
             "total_pages": total_pages,
         }
+
+    # ------------------------------------------------------------------ 考试组卷可用题库
+    @staticmethod
+    def _exam_pool_conditions(part_code: str | None = None, chapter_uid: str | None = None) -> tuple[str, list[Any]]:
+        """可用于自动判分模拟考试的选择题：已完整本地解析、非待核对、有解析、答案为单个 A-D。"""
+        conds = [
+            "q.needs_review = 0",
+            "q.origin = 'local'",
+            "q.explanation IS NOT NULL AND trim(q.explanation) <> ''",
+            "q.answer GLOB '[A-D]'",
+        ]
+        params: list[Any] = []
+        if part_code:
+            conds.append("q.part_code = ?")
+            params.append(part_code)
+        if chapter_uid:
+            conds.append("q.chapter_uid = ?")
+            params.append(chapter_uid)
+        return " AND ".join(conds), params
+
+    def get_exam_eligible_questions(self, part_code: str | None = None, chapter_uid: str | None = None) -> list[dict]:
+        where_sql, params = self._exam_pool_conditions(part_code, chapter_uid)
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT q.*, s.title AS source_title FROM questions q LEFT JOIN sources s ON s.id = q.source_id "
+                f"WHERE {where_sql} ORDER BY q.part_order, q.chapter_seq, q.number",
+                params,
+            ).fetchall()
+        items = []
+        for row in rows:
+            q = self._row_question(row)
+            opts = q.get("options") or []
+            if len(opts) == 4 and all(str(o).strip() for o in opts) and str(q.get("answer") or "").strip().upper() in ("A", "B", "C", "D"):
+                items.append(q)
+        return items
+
+    def bank_exam_pool_stats(self) -> dict:
+        """返回可用于模拟考试组卷的题库统计：总数 + 按部分/章节的可选题量。"""
+        where_sql, params = self._exam_pool_conditions()
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT q.part_code, q.part_name, q.part_order, q.chapter_uid, q.chapter_key, q.chapter_title, "
+                f"q.chapter_seq, COUNT(*) AS count FROM questions q WHERE {where_sql} "
+                f"GROUP BY q.part_code, q.part_name, q.part_order, q.chapter_uid, q.chapter_key, q.chapter_title, q.chapter_seq "
+                f"ORDER BY q.part_order, q.chapter_seq",
+                params,
+            ).fetchall()
+        parts_map: dict[str, dict] = {}
+        total = 0
+        for r in rows:
+            cnt = int(r["count"])
+            total += cnt
+            code = r["part_code"]
+            if code not in parts_map:
+                parts_map[code] = {
+                    "part_code": code,
+                    "part_name": r["part_name"],
+                    "count": 0,
+                    "chapters": [],
+                }
+            parts_map[code]["count"] += cnt
+            parts_map[code]["chapters"].append(
+                {
+                    "chapter_uid": r["chapter_uid"],
+                    "chapter_key": r["chapter_key"],
+                    "chapter_title": r["chapter_title"],
+                    "count": cnt,
+                }
+            )
+        return {"total": total, "parts": list(parts_map.values())}
 
     # ------------------------------------------------------------------ 统计
     def get_stats(self) -> dict:

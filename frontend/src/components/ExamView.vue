@@ -18,10 +18,12 @@ const toast = ref({ show: false, text: '', kind: 'ok' })
 let toastTimer = null
 
 const setup = reactive({
-  scope: 'directory', // manual | directory | global
+  scope: 'directory', // manual | directory | global | bank_random | bank_category
   directoryId: '',
   difficulty: 'medium', // easy | medium | hard
   duration: 60, // 30 / 60 / 120 / 180
+  bankPart: '', // 题库分类：科目 ds/co/os/cn（bank_category 使用）
+  bankChapter: '', // 可选章节 chapter_uid；留空表示整个科目
 })
 const selectedIds = ref([]) // 手动选中的知识点 ID
 const pickerSearch = ref('')
@@ -67,12 +69,38 @@ const pickerItems = computed(() => {
     )
   })
 })
+// 题目仓库中可用于选择题组卷的题库池（按科目 / 章节）
+const bankParts = computed(() => options.value?.bank?.parts || [])
+const bankTotal = computed(() => options.value?.bank?.total || 0)
+const selectedBankPart = computed(() => bankParts.value.find((p) => p.part_code === setup.bankPart) || null)
+const bankChapters = computed(() => selectedBankPart.value?.chapters || [])
+const bankAvailableCount = computed(() => {
+  if (setup.scope === 'bank_random') return bankTotal.value
+  if (setup.scope === 'bank_category') {
+    if (!selectedBankPart.value) return 0
+    if (setup.bankChapter) {
+      const ch = bankChapters.value.find((c) => c.chapter_uid === setup.bankChapter)
+      return ch ? ch.count : 0
+    }
+    return selectedBankPart.value.count || 0
+  }
+  return 0
+})
+const requiredChoiceCount = computed(() => selectedDuration.value?.choice || 0)
+const isBankScope = computed(() => setup.scope === 'bank_random' || setup.scope === 'bank_category')
+const bankInsufficient = computed(() =>
+  isBankScope.value && bankAvailableCount.value < requiredChoiceCount.value,
+)
 const canGenerate = computed(() => {
   if (!options.value || generating.value) return false
   if (setup.scope === 'manual') return selectedIds.value.length > 0
   if (setup.scope === 'directory') {
     const d = options.value.directories.find((x) => x.id === setup.directoryId)
     return !!d && d.node_count > 0
+  }
+  if (setup.scope === 'bank_random') return bankTotal.value > 0 && !bankInsufficient.value
+  if (setup.scope === 'bank_category') {
+    return !!selectedBankPart.value && bankAvailableCount.value > 0 && !bankInsufficient.value
   }
   return options.value.total_nodes > 0
 })
@@ -122,6 +150,9 @@ function durationLabel(minutes) {
 function paperModeLabel(mode) {
   if (mode === 'llm') return 'AI 大模型出题'
   if (mode === 'mixed') return 'AI 出题 + 模板补题'
+  if (mode === 'bank_ai') return '题库抽题 + AI 主观题'
+  if (mode === 'bank_mixed') return '题库抽题 + AI/模板主观题'
+  if (mode === 'bank_template') return '题库抽题 + 模板主观题'
   return '离线智能组卷'
 }
 
@@ -178,6 +209,14 @@ async function loadOptions() {
     if (!r.data.durations?.some((d) => d.minutes === setup.duration) && r.data.durations?.length) {
       setup.duration = r.data.durations[1]?.minutes || r.data.durations[0].minutes
     }
+    const bparts = r.data.bank?.parts || []
+    if (!setup.bankPart || !bparts.some((p) => p.part_code === setup.bankPart)) {
+      setup.bankPart = bparts[0]?.part_code || ''
+      setup.bankChapter = ''
+    }
+    if (setup.bankChapter && !bparts.some((p) => p.part_code === setup.bankPart && (p.chapters || []).some((c) => c.chapter_uid === setup.bankChapter))) {
+      setup.bankChapter = ''
+    }
   } catch (e) {
     loadError.value = '加载考试配置失败：' + errMsg(e)
   } finally {
@@ -224,6 +263,10 @@ async function handleGenerate() {
   }
   if (setup.scope === 'manual') payload.knowledge_point_ids = [...selectedIds.value]
   if (setup.scope === 'directory') payload.directory_id = setup.directoryId
+  if (setup.scope === 'bank_category') {
+    payload.bank_part_code = setup.bankPart
+    if (setup.bankChapter) payload.bank_chapter = setup.bankChapter
+  }
   try {
     const r = await generateExam(payload)
     adoptExam(r.data)
@@ -500,7 +543,7 @@ onBeforeUnmount(() => {
       <div class="exam-hero">
         <div>
           <h2>模拟考试</h2>
-          <p>按课程知识点与难度生成限时模拟卷，交卷后自动判分并给出逐题解析。</p>
+          <p>按知识图谱知识点或题目仓库生成限时模拟卷，交卷后自动判分并给出逐题解析。</p>
         </div>
         <div class="hero-pills">
           <span class="hero-pill">限时考试</span>
@@ -513,7 +556,7 @@ onBeforeUnmount(() => {
       <div class="setup-card">
         <!-- 1. 出题范围 -->
         <section class="cfg-section">
-          <div class="cfg-title"><span class="step">1</span> 出题范围 <small>选择课程目录、全局知识点或手动指定知识点</small></div>
+          <div class="cfg-title"><span class="step">1</span> 出题范围 <small>选择知识图谱范围，或从题目仓库随机 / 按分类抽题</small></div>
           <div class="scope-grid">
             <button type="button" class="scope-card" :class="{ active: setup.scope === 'manual' }" @click="setup.scope = 'manual'">
               <span class="scope-ico sm">选</span>
@@ -534,6 +577,20 @@ onBeforeUnmount(() => {
               <div>
                 <strong>AI · 全局知识点统一出题</strong>
                 <span>汇总所有分类目录的知识点，统一生成一套试卷</span>
+              </div>
+            </button>
+            <button type="button" class="scope-card bank-card" :class="{ active: setup.scope === 'bank_random' }" @click="setup.scope = 'bank_random'">
+              <span class="scope-ico bkr">库</span>
+              <div>
+                <strong>题库 · 随机抽题</strong>
+                <span>从题目仓库全部可用选择题中随机抽取，适合综合自测</span>
+              </div>
+            </button>
+            <button type="button" class="scope-card bank-card" :class="{ active: setup.scope === 'bank_category' }" @click="setup.scope = 'bank_category'">
+              <span class="scope-ico bkc">类</span>
+              <div>
+                <strong>题库 · 按分类抽题</strong>
+                <span>按题目仓库的科目/章节分类抽取，适合分章节专项练习</span>
               </div>
             </button>
           </div>
@@ -561,7 +618,64 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div v-else class="scope-detail manual-box">
+          <div v-else-if="setup.scope === 'bank_random'" class="scope-detail bank-detail">
+            <div class="bank-stat-line">
+              <span class="bank-pill total">题目仓库可用选择题 <b>{{ bankTotal }}</b> 道</span>
+              <span class="bank-pill pick">本卷随机抽取 <b>{{ requiredChoiceCount }}</b> 道</span>
+              <span class="bank-pill ai">主观题 {{ selectedDuration?.subjective || 0 }} 道由 AI 按相同范围与难度生成</span>
+            </div>
+            <div class="scope-tip" :class="{ warn: bankInsufficient || bankTotal === 0 }">
+              <template v-if="bankTotal === 0">
+                题目仓库暂无可用于组卷的选择题，请先到「题库」页上传题目册 PDF 与对应解析册 PDF。
+              </template>
+              <template v-else-if="bankInsufficient">
+                题库当前只有 {{ bankTotal }} 道可用选择题，不足本卷所需 {{ requiredChoiceCount }} 道，请缩短考试时长或先导入更多题库。
+              </template>
+              <template v-else>
+                每次生成都会从全部 {{ bankTotal }} 道可用选择题中<b>随机抽取 {{ requiredChoiceCount }} 道</b>作为选择题，不重复；题量配比保持 选择题 : 主观题 = 6 : 4。
+              </template>
+            </div>
+            <div class="bank-note">仅纳入本地规则完整整理的四选一单选题（有答案与解析）；多选/多空、待核对及选项异常题不参与自动判分，因此可用题量略少于入库总数。</div>
+          </div>
+
+          <div v-else-if="setup.scope === 'bank_category'" class="scope-detail bank-detail">
+            <div v-if="!bankParts.length" class="scope-tip warn">
+              题目仓库暂无可用于组卷的选择题，请先到「题库」页上传题目册 PDF 与对应解析册 PDF。
+            </div>
+            <template v-else>
+              <div class="bank-select-row">
+                <div class="bank-field">
+                  <label class="cfg-label" for="exam-bank-part">分类（科目）</label>
+                  <select id="exam-bank-part" v-model="setup.bankPart" class="cfg-select" @change="setup.bankChapter = ''">
+                    <option v-for="p in bankParts" :key="p.part_code" :value="p.part_code">{{ p.part_name }}（{{ p.count }} 道可抽）</option>
+                  </select>
+                </div>
+                <div class="bank-field">
+                  <label class="cfg-label" for="exam-bank-chapter">章节（可选，留空表示整个科目）</label>
+                  <select id="exam-bank-chapter" v-model="setup.bankChapter" class="cfg-select">
+                    <option value="">全部章节（{{ selectedBankPart?.count || 0 }} 道可抽）</option>
+                    <option v-for="c in bankChapters" :key="c.chapter_uid" :value="c.chapter_uid">第{{ c.chapter_key }}章 {{ c.chapter_title }}（{{ c.count }} 道可抽）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="bank-stat-line">
+                <span class="bank-pill total">所选分类可用 <b>{{ bankAvailableCount }}</b> 道</span>
+                <span class="bank-pill pick">本卷随机抽取 <b>{{ requiredChoiceCount }}</b> 道选择题</span>
+                <span class="bank-pill ai">主观题 {{ selectedDuration?.subjective || 0 }} 道由 AI 按同一分类与难度生成</span>
+              </div>
+              <div class="scope-tip" :class="{ warn: bankInsufficient }">
+                <template v-if="bankInsufficient">
+                  所选分类只有 {{ bankAvailableCount }} 道可用选择题，不足本卷所需 {{ requiredChoiceCount }} 道。请扩大章节/科目范围、缩短考试时长，或先导入更多题库题目。
+                </template>
+                <template v-else>
+                  将在「{{ selectedBankPart?.part_name }}<template v-if="setup.bankChapter"> · 第{{ bankChapters.find(c => c.chapter_uid === setup.bankChapter)?.chapter_key }}章 {{ bankChapters.find(c => c.chapter_uid === setup.bankChapter)?.chapter_title }}</template>」范围内<b>随机抽取 {{ requiredChoiceCount }} 道选择题</b>；主观题由 AI 根据该范围生成，题量配比保持 6 : 4。
+                </template>
+              </div>
+              <div class="bank-note">题库题目没有单独难度标签：难度选项主要影响主观题的出题深度与评分要求；选择题从所选分类中随机抽取。</div>
+            </template>
+          </div>
+
+          <div v-else-if="setup.scope === 'manual'" class="scope-detail manual-box">
             <div class="manual-tools">
               <input v-model="pickerSearch" class="cfg-input" type="text" placeholder="搜索知识点名称 / 描述 / 目录…" />
               <select v-model="pickerDirFilter" class="cfg-select small">
@@ -597,6 +711,7 @@ onBeforeUnmount(() => {
               <span>{{ d.desc }}</span>
             </button>
           </div>
+          <div v-if="isBankScope" class="bank-note diff-note">当前为题目仓库抽题：选择题直接来自题库（随机抽取），难度主要作用于 AI 生成的主观题与评分要求。</div>
         </section>
 
         <!-- 3. 时长 -->
@@ -625,13 +740,19 @@ onBeforeUnmount(() => {
             <span class="sum-chip">选择 {{ selectedDuration.choice }} · 主观 {{ selectedDuration.subjective }}（<b>6:4</b>）</span>
             <span class="sum-chip">选择每题 {{ options.choice_score }} 分 · 主观每题 {{ options.subjective_score }} 分</span>
             <span class="sum-chip">满分 <b>{{ selectedTotalScore }}</b> 分</span>
+            <span v-if="isBankScope" class="sum-chip bank">选题来源：题目仓库 · {{ setup.scope === 'bank_random' ? '随机抽题' : '按分类抽题' }}</span>
           </div>
           <button class="btn primary big" :disabled="!canGenerate || generating" @click="handleGenerate">
-            <span v-if="generating" class="spinner small"></span>{{ generating ? 'AI 正在出题…' : 'AI 生成模拟卷' }}
+            <span v-if="generating" class="spinner small"></span>{{ generating ? (isBankScope ? '正在组卷…' : 'AI 正在出题…') : (isBankScope ? '生成模拟卷（题库抽题）' : 'AI 生成模拟卷') }}
           </button>
         </div>
         <div v-if="generating" class="gen-progress">
-          正在根据所选范围与难度出题（{{ durationLabel(setup.duration) }} · {{ diffLabel(setup.difficulty) }}，共 {{ selectedDuration?.total || 0 }} 题）。题量较大时可能需要 1~2 分钟，请耐心等待…
+          <template v-if="isBankScope">
+            正在从题目仓库随机抽取 {{ requiredChoiceCount }} 道选择题，并生成 {{ selectedDuration?.subjective || 0 }} 道主观题（{{ durationLabel(setup.duration) }} · {{ diffLabel(setup.difficulty) }}，共 {{ selectedDuration?.total || 0 }} 题）。题量较大时可能需要 1~2 分钟，请耐心等待…
+          </template>
+          <template v-else>
+            正在根据所选范围与难度出题（{{ durationLabel(setup.duration) }} · {{ diffLabel(setup.difficulty) }}，共 {{ selectedDuration?.total || 0 }} 题）。题量较大时可能需要 1~2 分钟，请耐心等待…
+          </template>
         </div>
         <div v-if="generationError" class="gen-error">{{ generationError }}</div>
       </div>
@@ -648,7 +769,7 @@ onBeforeUnmount(() => {
             <div class="hi-title">{{ h.title }}</div>
             <div class="hi-meta">
               <span class="hi-status" :class="'st-' + h.status">{{ statusLabel(h.status) }}</span>
-              {{ h.mode === 'llm' ? 'AI 大模型出题' : h.mode === 'mixed' ? 'AI + 模板补题' : '离线智能组卷' }} · {{ h.created_at }} · 共 {{ h.total_questions }} 题
+              {{ paperModeLabel(h.mode) }} · {{ h.created_at }} · 共 {{ h.total_questions }} 题
             </div>
           </div>
           <div v-if="h.status === 'submitted'" class="hi-score">
@@ -684,6 +805,7 @@ onBeforeUnmount(() => {
           <div class="rule-title">考试规则</div>
           <ul>
             <li>共 {{ exam.total_questions }} 题，题型配比 选择题 : 主观题 = 6 : 4（{{ exam.choice_count }} 题 : {{ exam.subjective_count }} 题）。</li>
+            <li v-if="exam.scope && exam.scope.startsWith('bank_')">选择题从「题目仓库」随机抽取（{{ exam.scope === 'bank_category' ? '按所选分类' : '从全部可用题' }}）；主观题由 AI 按相同范围与难度生成，保持 6 : 4 配比。</li>
             <li>考试限时 {{ exam.duration_minutes }} 分钟，开始后页面显示倒计时；时间到会自动交卷。</li>
             <li>交卷后系统自动判分：选择题按标准答案判分，主观题由 AI/评分要点自动评阅，并给出逐题解析、参考答案与改进反馈。</li>
             <li>答题过程中会自动保存进度；考试开始后不可暂停计时，交卷后不可修改答案。</li>
@@ -1097,13 +1219,15 @@ onBeforeUnmount(() => {
 }
 .cfg-input:focus { border-color: #93c5fd; background: #fff; }
 
-.scope-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.scope-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; }
 .scope-card {
+  grid-column: span 2;
   display: flex; align-items: flex-start; gap: 10px;
   padding: 12px 12px; border: 1.5px solid #e2e8f0; border-radius: 12px;
   background: #fbfcfd; text-align: left; cursor: pointer; font-family: inherit;
   transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
 }
+.scope-card.bank-card { grid-column: span 3; background: #fcfdff; }
 .scope-card:hover { border-color: #bfdbfe; background: #fff; }
 .scope-card.active { border-color: #3b82f6; background: #eff6ff; box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1); }
 .scope-ico {
@@ -1113,11 +1237,24 @@ onBeforeUnmount(() => {
 .scope-ico.sm { background: linear-gradient(135deg, #22c55e, #16a34a); }
 .scope-ico.dir { background: linear-gradient(135deg, #3b82f6, #2563eb); }
 .scope-ico.glb { background: linear-gradient(135deg, #8b5cf6, #7c3aed); }
+.scope-ico.bkr { background: linear-gradient(135deg, #14b8a6, #0d9488); }
+.scope-ico.bkc { background: linear-gradient(135deg, #f59e0b, #d97706); }
 .scope-card strong { display: block; font-size: 13px; color: #1e293b; margin-bottom: 3px; line-height: 1.4; }
 .scope-card span { display: block; font-size: 11.5px; color: #64748b; line-height: 1.55; }
 .scope-detail { margin-top: 12px; padding: 12px 14px; background: #f8fafc; border: 1px solid #e8edf4; border-radius: 11px; }
 .scope-tip { margin-top: 7px; font-size: 12.5px; color: #475569; line-height: 1.65; }
 .scope-tip.warn { color: #b45309; }
+.bank-stat-line { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 8px; }
+.bank-pill { font-size: 11.5px; color: #475569; background: #fff; border: 1px solid #e2e8f0; border-radius: 999px; padding: 4px 10px; line-height: 1.5; }
+.bank-pill b { color: #1d4ed8; font-size: 13px; }
+.bank-pill.pick { color: #047857; background: #ecfdf5; border-color: #a7f3d0; }
+.bank-pill.pick b { color: #047857; }
+.bank-pill.ai { color: #6d28d9; background: #f5f3ff; border-color: #ddd6fe; }
+.bank-select-row { display: grid; grid-template-columns: 1fr 1.3fr; gap: 12px; margin-bottom: 10px; }
+.bank-field { display: flex; flex-direction: column; }
+.bank-field .cfg-select { width: 100%; box-sizing: border-box; }
+.bank-note { margin-top: 7px; font-size: 11.5px; color: #94a3b8; line-height: 1.65; }
+.bank-note.diff-note { margin-top: 9px; padding: 8px 10px; background: #f8fafc; border: 1px solid #e8edf4; border-radius: 9px; }
 
 .manual-tools { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
 .picker-list {
@@ -1177,6 +1314,7 @@ onBeforeUnmount(() => {
 .gen-summary { display: flex; flex-wrap: wrap; gap: 6px; }
 .sum-chip { font-size: 11.5px; color: #475569; background: #f1f5f9; border-radius: 8px; padding: 5px 9px; }
 .sum-chip b { color: #1d4ed8; }
+.sum-chip.bank { color: #6d28d9; background: #f5f3ff; }
 .gen-progress { margin-top: 10px; font-size: 12.5px; color: #2563eb; background: #eff6ff; border: 1px solid #dbeafe; border-radius: 9px; padding: 9px 12px; line-height: 1.65; }
 .gen-error { margin-top: 10px; font-size: 12.5px; color: #b91c1c; background: #fef2f2; border: 1px solid #fecaca; border-radius: 9px; padding: 9px 12px; line-height: 1.6; }
 
@@ -1455,6 +1593,8 @@ onBeforeUnmount(() => {
 /* 响应式 */
 @media (max-width: 980px) {
   .scope-grid, .diff-grid { grid-template-columns: 1fr; }
+  .scope-card, .scope-card.bank-card { grid-column: auto; }
+  .bank-select-row { grid-template-columns: 1fr; }
   .dur-grid { grid-template-columns: repeat(2, 1fr); }
   .result-stats { grid-template-columns: repeat(2, 1fr); }
   .exam-body { flex-direction: column; overflow-y: auto; }
