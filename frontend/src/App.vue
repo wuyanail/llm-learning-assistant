@@ -1,113 +1,356 @@
 <script setup>
-import { ref } from 'vue'
+import { ref, nextTick, onMounted } from 'vue'
 import { health, ask, upload } from './api'
 
-const status = ref('检测中…')
-const question = ref('')
-const answer = ref('')
-const sources = ref([])
-const uploadMsg = ref('')
+const messages = ref([]) // { id, role: 'user'|'assistant'|'system'|'typing', content, sources?, time }
+const input = ref('')
+const uploading = ref(false)
+const connected = ref(null) // null=检测中, true, false
+const chatEl = ref(null)
+const fileInput = ref(null)
+
+let msgId = 0
+
+function now() {
+  return new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
+}
+
+async function scrollToBottom() {
+  await nextTick()
+  if (chatEl.value) chatEl.value.scrollTop = chatEl.value.scrollHeight
+}
+
+function push(role, content, extra = {}) {
+  messages.value.push({
+    id: ++msgId,
+    role,
+    content,
+    sources: extra.sources || [],
+    time: now(),
+  })
+  scrollToBottom()
+}
 
 async function checkHealth() {
   try {
     const r = await health()
-    status.value = JSON.stringify(r.data)
+    connected.value = r.data.status === 'ok'
+    push('system', connected.value ? '已连接到后端，上传资料后即可提问' : '后端状态异常')
   } catch (e) {
-    status.value = '后端未启动：' + e.message
+    connected.value = false
+    push('system', '无法连接后端，请确认「启动后端.cmd」已运行')
   }
 }
-checkHealth()
 
-async function submit() {
-  if (!question.value.trim()) return
-  answer.value = '查询中…'
-  sources.value = []
-  try {
-    const r = await ask(question.value)
-    answer.value = r.data.answer
-    sources.value = r.data.sources || []
-  } catch (e) {
-    answer.value = '请求失败：' + e.message
-  }
+function triggerUpload() {
+  fileInput.value && fileInput.value.click()
 }
 
 async function onUpload(ev) {
   const f = ev.target.files[0]
+  ev.target.value = ''
   if (!f) return
-  uploadMsg.value = '上传中…'
+  uploading.value = true
+  push('system', `⏳ 正在上传「${f.name}」…`)
   try {
     const r = await upload(f)
-    uploadMsg.value = `已入库：${r.data.filename}（${r.data.chunks} 个片段）`
+    messages.value[messages.value.length - 1].content = `📄 已上传「${r.data.filename}」，拆分为 ${r.data.chunks} 个片段`
   } catch (e) {
-    uploadMsg.value = '上传失败：' + e.message
+    messages.value[messages.value.length - 1].content = `⚠️ 上传失败：${e.response?.data?.detail || e.message}`
+  } finally {
+    uploading.value = false
+    scrollToBottom()
   }
 }
+
+async function send() {
+  const q = input.value.trim()
+  if (!q || uploading.value) return
+  push('user', q)
+  input.value = ''
+  autoReset()
+  const typing = { id: ++msgId, role: 'typing', content: '', time: now() }
+  messages.value.push(typing)
+  await scrollToBottom()
+  try {
+    const r = await ask(q)
+    messages.value = messages.value.filter((m) => m !== typing)
+    push('assistant', r.data.answer, { sources: r.data.sources || [] })
+  } catch (e) {
+    messages.value = messages.value.filter((m) => m !== typing)
+    push('assistant', `⚠️ 请求失败：${e.response?.data?.detail || e.message}`)
+  }
+}
+
+function autoReset() {
+  const el = document.querySelector('.input-area textarea')
+  if (el) {
+    el.style.height = 'auto'
+  }
+}
+
+function autoResize(e) {
+  const el = e.target
+  el.style.height = 'auto'
+  el.style.height = Math.min(el.scrollHeight, 120) + 'px'
+}
+
+function onKeydown(e) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    e.preventDefault()
+    send()
+  }
+}
+
+function clearChat() {
+  messages.value = []
+}
+
+onMounted(checkHealth)
 </script>
 
 <template>
-  <main class="wrap">
-    <h1>LLM 学习助手</h1>
-    <p class="status">后端状态：{{ status }}</p>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">AI</span>
+        <span class="title">LLM 学习助手</span>
+        <span class="status" :class="{ on: connected === true, off: connected === false }">
+          <i class="dot"></i>{{ connected === true ? '在线' : connected === false ? '离线' : '连接中' }}
+        </span>
+      </div>
+      <button class="ghost" @click="clearChat">清空</button>
+    </header>
 
-    <section>
-      <h2>1. 上传课程资料（PDF / DOCX / TXT）</h2>
-      <input type="file" accept=".pdf,.docx,.txt" @change="onUpload" />
-      <p>{{ uploadMsg }}</p>
-    </section>
+    <main ref="chatEl" class="chat">
+      <template v-for="m in messages" :key="m.id">
+        <div v-if="m.role === 'system'" class="sys">{{ m.content }}</div>
 
-    <section>
-      <h2>2. 提问</h2>
-      <textarea v-model="question" rows="3" placeholder="输入你的问题…"></textarea>
-      <button @click="submit">提问</button>
-    </section>
+        <div v-else-if="m.role === 'user'" class="row me">
+          <div class="bubble user">
+            <div class="text">{{ m.content }}</div>
+          </div>
+          <div class="avatar user-av">我</div>
+        </div>
 
-    <section v-if="answer">
-      <h2>回答</h2>
-      <p class="answer">{{ answer }}</p>
-      <h3>引用来源</h3>
-      <ul>
-        <li v-for="(s, i) in sources" :key="i">
-          {{ s.source }} · 片段 {{ s.chunk }} · 相似度 {{ s.score }}
-        </li>
-      </ul>
-    </section>
-  </main>
+        <div v-else-if="m.role === 'assistant'" class="row ai">
+          <div class="avatar ai-av">AI</div>
+          <div class="bubble ai">
+            <div class="text">{{ m.content }}</div>
+            <div v-if="m.sources && m.sources.length" class="sources">
+              <span class="src-label">引用</span>
+              <span v-for="(s, i) in m.sources" :key="i" class="src-chip">
+                {{ s.source }} · 片段{{ s.chunk }} · {{ s.score }}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div v-else class="row ai">
+          <div class="avatar ai-av">AI</div>
+          <div class="bubble ai typing">
+            <span class="dot"></span><span class="dot"></span><span class="dot"></span>
+          </div>
+        </div>
+      </template>
+    </main>
+
+    <footer class="inputbar">
+      <button class="icon-btn" title="上传课程资料（PDF/DOCX/TXT）" :disabled="uploading" @click="triggerUpload">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+      </button>
+      <input ref="fileInput" type="file" accept=".pdf,.docx,.txt" hidden @change="onUpload" />
+      <div class="input-area">
+        <textarea
+          v-model="input"
+          rows="1"
+          placeholder="输入你的问题…（Enter 发送，Shift+Enter 换行）"
+          @input="autoResize"
+          @keydown="onKeydown"
+        ></textarea>
+      </div>
+      <button class="send-btn" title="发送" :disabled="uploading" @click="send">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
+      </button>
+    </footer>
+  </div>
 </template>
 
 <style>
+* { box-sizing: border-box; }
+html, body, #app { height: 100%; margin: 0; }
 body {
-  font-family: -apple-system, "Microsoft YaHei", sans-serif;
-  margin: 0;
-  background: #f5f6f8;
-  color: #222;
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  color: #1f2329;
+  background: #eef1f5;
 }
-.wrap { max-width: 760px; margin: 0 auto; padding: 24px; }
-h1 { font-size: 24px; }
-.status { color: #666; font-size: 13px; }
-section {
+
+.app {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+  background: #f7f8fa;
+  box-shadow: 0 0 30px rgba(0, 0, 0, 0.06);
+}
+
+/* 顶栏 */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 18px;
   background: #fff;
+  border-bottom: 1px solid #e6e8eb;
+}
+.brand { display: flex; align-items: center; gap: 10px; }
+.logo {
+  width: 32px; height: 32px;
+  display: grid; place-items: center;
+  background: linear-gradient(135deg, #3b82f6, #2563eb);
+  color: #fff; font-weight: 700; font-size: 14px;
+  border-radius: 9px;
+}
+.title { font-weight: 600; font-size: 16px; }
+.status {
+  display: flex; align-items: center; gap: 5px;
+  font-size: 12px; color: #9aa1ab;
+}
+.status .dot { width: 8px; height: 8px; border-radius: 50%; background: #c4c9d1; }
+.status.on { color: #16a34a; }
+.status.on .dot { background: #16a34a; box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.15); }
+.status.off { color: #dc2626; }
+.status.off .dot { background: #dc2626; }
+.ghost {
+  border: 0; background: transparent; color: #7a828d;
+  font-size: 13px; cursor: pointer; padding: 6px 10px; border-radius: 8px;
+}
+.ghost:hover { background: #f0f2f5; color: #333; }
+
+/* 聊天区 */
+.chat {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.sys {
+  align-self: center;
+  max-width: 80%;
+  text-align: center;
+  font-size: 12px;
+  color: #9aa1ab;
+  background: #eef0f3;
+  padding: 5px 12px;
+  border-radius: 12px;
+}
+.row { display: flex; gap: 10px; align-items: flex-end; }
+.row.me { justify-content: flex-end; }
+.row.ai { justify-content: flex-start; }
+
+.avatar {
+  flex: none;
+  width: 34px; height: 34px;
+  display: grid; place-items: center;
   border-radius: 10px;
-  padding: 16px 20px;
-  margin: 16px 0;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+  font-size: 13px; font-weight: 600; color: #fff;
 }
-h2 { font-size: 17px; margin: 0 0 10px; }
-textarea {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 10px;
-  border: 1px solid #ddd;
-  border-radius: 8px;
+.user-av { background: #22c55e; }
+.ai-av { background: linear-gradient(135deg, #3b82f6, #2563eb); }
+
+.bubble {
+  max-width: 76%;
+  padding: 10px 14px;
+  border-radius: 16px;
+  line-height: 1.65;
+  font-size: 14px;
+  word-break: break-word;
 }
-button {
-  margin-top: 10px;
-  padding: 8px 18px;
-  background: #2f6fed;
+.bubble.user {
+  background: linear-gradient(135deg, #3b82f6, #2563eb);
   color: #fff;
-  border: 0;
-  border-radius: 8px;
-  cursor: pointer;
+  border-bottom-right-radius: 4px;
 }
-.answer { white-space: pre-wrap; line-height: 1.7; }
-ul { font-size: 13px; color: #555; }
+.bubble.ai {
+  background: #fff;
+  border: 1px solid #eceef1;
+  border-bottom-left-radius: 4px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+}
+.bubble .text { white-space: pre-wrap; }
+
+.sources {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #e6e8eb;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.src-label { font-size: 11px; color: #b0b6be; }
+.src-chip {
+  font-size: 11px;
+  color: #4b6bfb;
+  background: #eef2ff;
+  padding: 2px 8px;
+  border-radius: 8px;
+}
+
+/* 打字指示器 */
+.typing { display: flex; gap: 4px; padding: 14px 16px; }
+.typing .dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #b6bcc5;
+  animation: blink 1.2s infinite ease-in-out;
+}
+.typing .dot:nth-child(2) { animation-delay: 0.2s; }
+.typing .dot:nth-child(3) { animation-delay: 0.4s; }
+@keyframes blink { 0%, 80%, 100% { opacity: 0.25; } 40% { opacity: 1; } }
+
+/* 输入栏 */
+.inputbar {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 12px 16px;
+  background: #fff;
+  border-top: 1px solid #e6e8eb;
+}
+.icon-btn {
+  flex: none;
+  width: 40px; height: 40px;
+  display: grid; place-items: center;
+  border: 1px solid #e2e5ea; background: #fff; color: #5b6472;
+  border-radius: 12px; cursor: pointer;
+}
+.icon-btn:hover { background: #f0f2f5; }
+.icon-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.input-area {
+  flex: 1;
+  border: 1px solid #e2e5ea;
+  border-radius: 12px;
+  padding: 8px 12px;
+  background: #fafbfc;
+}
+.input-area textarea {
+  width: 100%;
+  border: 0; outline: none; resize: none;
+  background: transparent;
+  font: inherit; font-size: 14px;
+  line-height: 1.5;
+  max-height: 120px;
+}
+.send-btn {
+  flex: none;
+  width: 40px; height: 40px;
+  display: grid; place-items: center;
+  border: 0; border-radius: 12px;
+  background: linear-gradient(135deg, #3b82f6, #2563eb);
+  color: #fff; cursor: pointer;
+}
+.send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 </style>
