@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+backend/data/
+backend/.env
+.tmp/
+*.egg-info/
+.deps-test/
+.deps/
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# 其它
+.DS_Store
+Thumbs.db
+*.log

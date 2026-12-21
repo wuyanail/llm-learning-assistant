@@ -1,0 +1,24 @@
+"""FastAPI 应用入口。"""
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.config import get_settings
+from app.routes import documents, health, qa
+
+app = FastAPI(title=get_settings().app_name)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.include_router(health.router, tags=["health"])
+app.include_router(documents.router, prefix="/api", tags=["documents"])
+app.include_router(qa.router, prefix="/api", tags=["qa"])
+
+
+@app.get("/")
+def root() -> dict:
+    return {"message": get_settings().app_name, "docs": "/docs"}

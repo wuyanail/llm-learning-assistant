@@ -1,0 +1,47 @@
+"""应用配置：从环境变量 / backend/.env 读取，未配置时使用安全的模拟回退默认值。"""
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent  # backend/
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(BACKEND_DIR / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "LLM 学习助手"
+
+    data_dir: Path = BACKEND_DIR / "data"
+    store_dir: Path = BACKEND_DIR / "data" / "store"
+
+    # 大模型（OpenAI 兼容接口）
+    llm_api_base: str = ""
+    llm_api_key: str = ""
+    llm_model: str = "gpt-4o-mini"
+    llm_mock: bool = True
+
+    # 向量化（OpenAI 兼容接口）
+    embedding_api_base: str = ""
+    embedding_api_key: str = ""
+    embedding_model: str = "text-embedding-3-small"
+    embedding_mock: bool = True
+    embedding_dim: int = 384
+
+    # 检索参数
+    chunk_size: int = 500
+    chunk_overlap: int = 80
+    top_k: int = 4
+
+    def ensure_dirs(self) -> Path:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        return self.data_dir
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
