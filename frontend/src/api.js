@@ -56,6 +56,14 @@ export const saveExamAnswers = (id, answers) => http.put(`/api/exams/${id}/answe
 export const submitExam = (id, payload = {}) => http.post(`/api/exams/${id}/submit`, payload, { timeout: 300000 })
 export const deleteExam = (id) => http.delete(`/api/exams/${id}`)
 
+// ---------------- 题目仓库 ----------------
+export const getQuestionBankStats = () => http.get('/api/question-bank/stats')
+export const listQuestionBank = (params = {}) => http.get('/api/question-bank/questions', { params })
+export const importQuestionBank = (formData) =>
+  http.post('/api/question-bank/import', formData, { timeout: 600000 })
+export const deleteQuestionBankSource = (sourceId) =>
+  http.delete(`/api/question-bank/sources/${sourceId}`)
+
 /**
  * 流式问答：通过 fetch + ReadableStream 读取后端 SSE。
  * 回调：onSources(来源数组) / onToken(文本片段) / onDone()
