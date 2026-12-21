@@ -1,7 +1,8 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
-  getGraph, extractGraph, clearGraph,
+  getGraph, extractGraph, clearGraph, searchGraph,
+  createDirectory, renameDirectory, deleteDirectory,
   createNode, updateNode, deleteNode,
   createEdge, updateEdge, deleteEdge,
 } from '../api'
@@ -10,6 +11,8 @@ const emit = defineEmits(['ask'])
 
 const graph = ref({ nodes: [], edges: [] })
 const documents = ref([])
+const directories = ref([]) // 分类目录列表（含每个目录的 node_count / edge_count）
+const currentDirectoryId = ref('') // 当前选中的分类目录
 const loading = ref(true)
 const extracting = ref(false)
 const extractSource = ref('')
@@ -23,6 +26,20 @@ let toastTimer = null
 
 const CATEGORIES = ['概念', '方法', '技术', '工具', '其他']
 const RELATIONS = ['包含', '属于', '基于', '依赖', '使用', '组成', '用于', '相关']
+
+// 关键词搜索状态
+const searchQuery = ref('')
+const searchScope = ref('current') // 'current' 当前目录 | 'global' 全局
+const searchResults = ref([])
+const searchOpen = ref(false)
+const searching = ref(false)
+const searchError = ref('')
+let searchTimer = null
+let searchSeq = 0
+
+const currentDirectory = computed(() => directories.value.find((d) => d.id === currentDirectoryId.value) || null)
+const currentDirName = computed(() => currentDirectory.value?.name || '')
+const searchTokens = computed(() => searchQuery.value.trim().toLowerCase().split(/\s+/).filter(Boolean))
 
 // ------------------------------------------------------------ 布局与仿真
 const size = reactive({ w: 800, h: 560 })
@@ -311,6 +328,7 @@ function screenToWorld(clientX, clientY) {
 // ------------------------------------------------------------ 交互：平移 / 拖拽节点
 function onStageDown(e) {
   if (e.button !== 0) return
+  searchOpen.value = false
   panning = {
     pointerId: e.pointerId,
     startX: e.clientX,
@@ -433,6 +451,10 @@ function nodeName(id) {
   return nodeMap.value[id]?.name || '（已删除）'
 }
 
+function dirName(id) {
+  return directories.value.find((d) => d.id === id)?.name || '未知目录'
+}
+
 // ------------------------------------------------------------ 颜色
 const FIXED_COLORS = {
   概念: '#3b82f6',
@@ -465,6 +487,10 @@ function showToast(text, kind = 'ok') {
 }
 
 function applyGraph(data, relayout = false) {
+  if (Array.isArray(data.directories)) directories.value = data.directories
+  if (data.directory_id && data.directory_id !== currentDirectoryId.value) {
+    currentDirectoryId.value = data.directory_id
+  }
   graph.value = { nodes: data.nodes || [], edges: data.edges || [] }
   if (data.documents) documents.value = data.documents
   if (relayout) fittedOnce = false
@@ -477,21 +503,36 @@ function applyGraph(data, relayout = false) {
   if (!graph.value.nodes.length) {
     alpha = 0
     stopSim()
+    if (relayout) {
+      view.scale = 1
+      view.tx = 0
+      view.ty = 0
+    }
     return
   }
   alpha = relayout ? 1 : Math.max(alpha, 0.8)
   startSim()
+  if (searchOpen.value && searchQuery.value.trim()) runSearch()
 }
 
 async function loadGraph(relayout = false) {
   try {
-    const r = await getGraph()
+    const r = await getGraph(currentDirectoryId.value || undefined)
     applyGraph(r.data, relayout)
   } catch (e) {
     showToast('加载图谱失败：' + errMsg(e), 'err')
   } finally {
     loading.value = false
   }
+}
+
+async function switchDirectory(id) {
+  if (!id || id === currentDirectoryId.value) return
+  currentDirectoryId.value = id
+  selected.value = null
+  searchOpen.value = false
+  loading.value = true
+  await loadGraph(true)
 }
 
 function measure() {
@@ -518,15 +559,16 @@ function relayout() {
 async function runExtract() {
   if (extracting.value) return
   extracting.value = true
+  const dirLabel = currentDirName.value || '当前目录'
   try {
-    const r = await extractGraph(extractSource.value || null)
+    const r = await extractGraph(extractSource.value || null, currentDirectoryId.value || null)
     const d = r.data
     applyGraph(d, false)
     const modeTxt = d.mode === 'llm' ? '大模型抽取' : '规则抽取'
     if (d.created_nodes === 0 && d.created_edges === 0) {
-      showToast(`抽取完成（${modeTxt}）：没有发现新的知识点或关系`)
+      showToast(`抽取完成（${modeTxt}）：在「${dirLabel}」中没有发现新的知识点或关系`)
     } else {
-      showToast(`抽取完成（${modeTxt}）：新增 ${d.created_nodes} 个知识点、${d.created_edges} 条关系`)
+      showToast(`抽取完成（${modeTxt}）：在「${dirLabel}」新增 ${d.created_nodes} 个知识点、${d.created_edges} 条关系`)
     }
   } catch (e) {
     showToast('抽取失败：' + errMsg(e), 'err')
@@ -537,17 +579,19 @@ async function runExtract() {
 
 function askClearGraph() {
   if (!graph.value.nodes.length && !graph.value.edges.length) {
-    showToast('图谱已经是空的')
+    showToast('当前目录已经是空的')
     return
   }
+  const dirLabel = currentDirName.value || '当前目录'
+  const dirId = currentDirectoryId.value
   confirmState.value = {
-    text: `确定清空整个知识图谱吗？将删除 ${graph.value.nodes.length} 个知识点和 ${graph.value.edges.length} 条关系，且不可恢复。`,
+    text: `确定清空目录「${dirLabel}」吗？将删除其中的 ${graph.value.nodes.length} 个知识点和 ${graph.value.edges.length} 条关系，且不可恢复（其它目录不受影响）。`,
     run: async () => {
       try {
-        const r = await clearGraph()
+        const r = await clearGraph(dirId)
         selected.value = null
         applyGraph(r.data, true)
-        showToast('已清空知识图谱')
+        showToast(`已清空目录「${dirLabel}」`)
       } catch (e) {
         showToast('清空失败：' + errMsg(e), 'err')
       }
@@ -561,10 +605,150 @@ async function runConfirm() {
   if (c && c.run) await c.run()
 }
 
+// ------------------------------------------------------------ 关键词搜索
+function highlightSegments(text, tokens) {
+  const src = String(text || '')
+  if (!src || !tokens || !tokens.length) return [{ text: src, hit: false }]
+  const lower = src.toLowerCase()
+  const ranges = []
+  for (const token of tokens) {
+    if (!token) continue
+    let idx = lower.indexOf(token)
+    while (idx !== -1) {
+      ranges.push([idx, idx + token.length])
+      idx = lower.indexOf(token, idx + token.length)
+    }
+  }
+  if (!ranges.length) return [{ text: src, hit: false }]
+  ranges.sort((a, b) => a[0] - b[0])
+  const merged = []
+  for (const r of ranges) {
+    const last = merged[merged.length - 1]
+    if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1])
+    else merged.push([r[0], r[1]])
+  }
+  const segs = []
+  let cur = 0
+  for (const [s, e] of merged) {
+    if (s > cur) segs.push({ text: src.slice(cur, s), hit: false })
+    segs.push({ text: src.slice(s, e), hit: true })
+    cur = e
+  }
+  if (cur < src.length) segs.push({ text: src.slice(cur), hit: false })
+  return segs
+}
+
+function searchSnippet(text, tokens) {
+  const src = String(text || '').trim()
+  if (!src) return ''
+  const lower = src.toLowerCase()
+  let first = -1
+  for (const t of tokens || []) {
+    const idx = lower.indexOf(t)
+    if (idx !== -1 && (first === -1 || idx < first)) first = idx
+  }
+  if (first === -1) return src.length > 96 ? src.slice(0, 96) + '…' : src
+  const start = Math.max(0, first - 28)
+  const end = Math.min(src.length, start + 100)
+  return (start > 0 ? '…' : '') + src.slice(start, end) + (end < src.length ? '…' : '')
+}
+
+function resetSearchState() {
+  searchSeq++
+  clearTimeout(searchTimer)
+  searchResults.value = []
+  searchOpen.value = false
+  searching.value = false
+  searchError.value = ''
+}
+
+function onSearchInput() {
+  clearTimeout(searchTimer)
+  if (!searchQuery.value.trim()) {
+    resetSearchState()
+    return
+  }
+  searchTimer = setTimeout(runSearch, 220)
+}
+
+function onSearchFocus() {
+  if (searchQuery.value.trim()) {
+    searchOpen.value = true
+    runSearch()
+  }
+}
+
+function onSearchScopeChange() {
+  if (searchQuery.value.trim()) runSearch()
+}
+
+function runSearch() {
+  clearTimeout(searchTimer)
+  const q = searchQuery.value.trim()
+  if (!q) {
+    resetSearchState()
+    return
+  }
+  const seq = ++searchSeq
+  const dirId = searchScope.value === 'current' ? currentDirectoryId.value || null : null
+  searching.value = true
+  searchError.value = ''
+  searchOpen.value = true
+  searchGraph(q, dirId)
+    .then((r) => {
+      if (seq !== searchSeq) return
+      searchResults.value = r.data.results || []
+      searching.value = false
+    })
+    .catch((e) => {
+      if (seq !== searchSeq) return
+      searching.value = false
+      searchResults.value = []
+      searchError.value = errMsg(e)
+    })
+}
+
+function clearSearch() {
+  clearTimeout(searchTimer)
+  searchSeq++
+  searchQuery.value = ''
+  resetSearchState()
+}
+
+function centerOnNode(nodeId) {
+  const p = pos[nodeId]
+  if (!p) return
+  const detailReserved = 330
+  const availW = Math.max(220, size.w - detailReserved)
+  const ns = clamp(Math.max(view.scale, 0.9), 0.3, 1.6)
+  view.scale = ns
+  view.tx = availW / 2 + 12 - p.x * ns
+  view.ty = size.h / 2 - p.y * ns
+}
+
+async function goToResult(node) {
+  searchOpen.value = false
+  const targetId = node.id
+  if (node.directory_id && node.directory_id !== currentDirectoryId.value) {
+    currentDirectoryId.value = node.directory_id
+    selected.value = null
+    loading.value = true
+    await loadGraph(true)
+  }
+  await nextTick()
+  if (!nodeMap.value[targetId]) {
+    showToast('未找到该知识点，可能已被删除', 'err')
+    return
+  }
+  selected.value = { kind: 'node', id: targetId }
+  centerOnNode(targetId)
+}
+
 // ------------------------------------------------------------ 表单：新增 / 编辑
 const modalTitle = computed(() => {
   const m = modal.value
   if (!m) return ''
+  if (m.type === 'directory') return m.mode === 'create' ? '新建分类目录' : '重命名目录'
   if (m.type === 'node') return m.mode === 'create' ? '添加知识点' : '编辑知识点'
   return m.mode === 'create' ? '添加关系' : '编辑关系'
 })
@@ -573,7 +757,7 @@ function openCreateNode() {
   modal.value = {
     type: 'node',
     mode: 'create',
-    data: { name: '', category: '概念', description: '' },
+    data: { name: '', category: '概念', directory_id: currentDirectoryId.value, description: '' },
     error: '',
     saving: false,
   }
@@ -584,9 +768,70 @@ function openEditNode(node) {
     type: 'node',
     mode: 'edit',
     id: node.id,
-    data: { name: node.name || '', category: node.category || '概念', description: node.description || '' },
+    data: {
+      name: node.name || '',
+      category: node.category || '概念',
+      directory_id: node.directory_id || currentDirectoryId.value,
+      description: node.description || '',
+    },
     error: '',
     saving: false,
+  }
+}
+
+function openCreateDir() {
+  modal.value = {
+    type: 'directory',
+    mode: 'create',
+    data: { name: '' },
+    error: '',
+    saving: false,
+  }
+}
+
+function openRenameDir(dir) {
+  modal.value = {
+    type: 'directory',
+    mode: 'rename',
+    id: dir.id,
+    data: { name: dir.name || '' },
+    error: '',
+    saving: false,
+  }
+}
+
+function askDeleteDir(dir) {
+  if (directories.value.length <= 1) {
+    showToast('至少需要保留一个分类目录', 'err')
+    return
+  }
+  if (dir.node_count > 0 || dir.edge_count > 0) {
+    confirmState.value = {
+      text: `确定删除目录「${dir.name}」吗？该目录下的 ${dir.node_count} 个知识点和 ${dir.edge_count} 条关系将一并删除，且不可恢复（其它目录不受影响）。`,
+      run: async () => {
+        await doDeleteDirectory(dir, true)
+      },
+    }
+  } else {
+    doDeleteDirectory(dir, false)
+  }
+}
+
+async function doDeleteDirectory(dir, cascade) {
+  try {
+    const r = await deleteDirectory(dir.id, cascade)
+    if (Array.isArray(r.data.directories)) directories.value = r.data.directories
+    if (currentDirectoryId.value === dir.id) {
+      currentDirectoryId.value = r.data.fallback_directory_id || directories.value[0]?.id || ''
+      selected.value = null
+      loading.value = true
+      await loadGraph(true)
+    } else if (searchOpen.value && searchQuery.value.trim()) {
+      runSearch()
+    }
+    showToast(`已删除目录「${dir.name}」`)
+  } catch (e) {
+    showToast('删除目录失败：' + errMsg(e), 'err')
   }
 }
 
@@ -619,6 +864,34 @@ async function submitModal() {
   const m = modal.value
   if (!m || m.saving) return
   m.error = ''
+
+  if (m.type === 'directory') {
+    const name = (m.data.name || '').trim()
+    if (!name) {
+      m.error = '请输入目录名称'
+      return
+    }
+    m.saving = true
+    try {
+      if (m.mode === 'create') {
+        const r = await createDirectory(name)
+        modal.value = null
+        selected.value = null
+        applyGraph(r.data, true)
+        showToast(`已新建目录「${name}」`)
+      } else {
+        const r = await renameDirectory(m.id, name)
+        modal.value = null
+        if (Array.isArray(r.data.directories)) directories.value = r.data.directories
+        showToast('已重命名目录')
+      }
+    } catch (e) {
+      m.error = errMsg(e)
+      m.saving = false
+    }
+    return
+  }
+
   if (m.type === 'node') {
     const name = (m.data.name || '').trim()
     if (!name) {
@@ -629,14 +902,24 @@ async function submitModal() {
       name,
       category: (m.data.category || '').trim() || '概念',
       description: (m.data.description || '').trim(),
+      directory_id: m.data.directory_id || currentDirectoryId.value,
     }
     m.saving = true
+    const prevDir = currentDirectoryId.value
     try {
       const r = m.mode === 'create' ? await createNode(payload) : await updateNode(m.id, payload)
       modal.value = null
-      applyGraph(r.data, false)
-      if (m.mode === 'create' && r.data.node) selected.value = { kind: 'node', id: r.data.node.id }
-      showToast(m.mode === 'create' ? '已添加知识点' : '已保存修改')
+      const moved = m.mode === 'edit' && !!r.data.directory_id && r.data.directory_id !== prevDir
+      applyGraph(r.data, moved)
+      if (r.data.node && (m.mode === 'create' || moved)) selected.value = { kind: 'node', id: r.data.node.id }
+      if (m.mode === 'create') {
+        showToast(`已添加知识点到「${dirName(r.data.node?.directory_id || currentDirectoryId.value)}」`)
+      } else if (moved) {
+        const n = r.data.removed_edges || 0
+        showToast(n > 0 ? `已移动到「${dirName(r.data.directory_id)}」，原有 ${n} 条关系因目录独立已移除` : `已移动到「${dirName(r.data.directory_id)}」`)
+      } else {
+        showToast('已保存修改')
+      }
     } catch (e) {
       m.error = errMsg(e)
       m.saving = false
@@ -750,6 +1033,7 @@ onBeforeUnmount(() => {
     <div class="g-toolbar">
       <div class="g-head">
         <strong>知识图谱</strong>
+        <span v-if="currentDirName" class="g-curdir" title="当前选中的分类目录">{{ currentDirName }}</span>
         <span class="g-count">{{ graph.nodes.length }} 个知识点 · {{ graph.edges.length }} 条关系</span>
       </div>
       <div class="g-actions">
@@ -758,14 +1042,14 @@ onBeforeUnmount(() => {
             <option value="">全部资料</option>
             <option v-for="d in documents" :key="d.source" :value="d.source">{{ d.source }}（{{ d.chunks }} 段）</option>
           </select>
-          <button class="btn primary" :disabled="extracting || !documents.length" @click="runExtract">
+          <button class="btn primary" :disabled="extracting || !documents.length" title="抽取并合并到当前目录" @click="runExtract">
             {{ extracting ? '抽取中…' : '从资料抽取' }}
           </button>
         </div>
-        <button class="btn" @click="openCreateNode">＋ 知识点</button>
-        <button class="btn" :disabled="graph.nodes.length < 2" @click="openCreateEdge()">＋ 关系</button>
+        <button class="btn" title="添加到当前目录" @click="openCreateNode">＋ 知识点</button>
+        <button class="btn" title="连接当前目录内的两个知识点" :disabled="graph.nodes.length < 2" @click="openCreateEdge()">＋ 关系</button>
         <button class="btn" :disabled="!graph.nodes.length" @click="relayout">重新布局</button>
-        <button class="btn danger-ghost" :disabled="!graph.nodes.length && !graph.edges.length" @click="askClearGraph">清空</button>
+        <button class="btn danger-ghost" title="清空当前目录" :disabled="!graph.nodes.length && !graph.edges.length" @click="askClearGraph">清空</button>
       </div>
     </div>
 
@@ -773,16 +1057,100 @@ onBeforeUnmount(() => {
       还没有上传课程资料：请先到「对话」页上传 PDF / DOCX / TXT，再回来抽取知识图谱；也可以先手动添加知识点。
     </div>
 
-    <div
-      ref="stageEl"
-      class="stage-wrap"
-      @wheel.prevent="onWheel"
-      @pointerdown="onStageDown"
-      @pointermove="onStageMove"
-      @pointerup="onStageUp"
-      @pointercancel="onStageUp"
-    >
-      <svg class="stage" :width="size.w" :height="size.h" :viewBox="`0 0 ${size.w} ${size.h}`">
+    <div class="g-main">
+      <!-- 分类目录侧栏 -->
+      <aside class="dir-sidebar">
+        <div class="dir-head">
+          <span class="dir-title">分类目录</span>
+          <button class="dir-add" title="新建分类目录" @click="openCreateDir">＋</button>
+        </div>
+        <ul class="dir-list">
+          <li
+            v-for="d in directories"
+            :key="d.id"
+            class="dir-item"
+            :class="{ active: d.id === currentDirectoryId }"
+            :title="`${d.node_count} 个知识点 · ${d.edge_count} 条关系`"
+            @click="switchDirectory(d.id)"
+          >
+            <svg class="dir-ico" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+            <span class="dir-name">{{ d.name }}</span>
+            <span class="dir-count">{{ d.node_count }}</span>
+            <span class="dir-actions">
+              <button title="重命名目录" @click.stop="openRenameDir(d)">✎</button>
+              <button title="删除目录" @click.stop="askDeleteDir(d)">×</button>
+            </span>
+          </li>
+        </ul>
+        <div class="dir-foot">各目录的知识点与关系相互独立；在知识点的「编辑」中可移动到其它目录。</div>
+      </aside>
+
+      <div
+        ref="stageEl"
+        class="stage-wrap"
+        @wheel.prevent="onWheel"
+        @pointerdown="onStageDown"
+        @pointermove="onStageMove"
+        @pointerup="onStageUp"
+        @pointercancel="onStageUp"
+      >
+        <!-- 关键词搜索 -->
+        <div class="search-box" @pointerdown.stop @wheel.stop>
+          <div class="search-row">
+            <svg class="search-ico" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input
+              v-model="searchQuery"
+              class="search-input"
+              type="text"
+              placeholder="搜索知识点关键词…"
+              autocomplete="off"
+              @input="onSearchInput"
+              @focus="onSearchFocus"
+              @keydown.enter.prevent="runSearch"
+              @keydown.esc="searchOpen = false"
+            />
+            <select v-model="searchScope" class="search-scope" title="搜索范围" @change="onSearchScopeChange">
+              <option value="current">当前目录</option>
+              <option value="global">全局</option>
+            </select>
+            <button v-if="searchQuery" class="search-clear" title="清除搜索" @click="clearSearch">×</button>
+          </div>
+          <div v-if="searchOpen" class="search-panel">
+            <div class="sr-head">
+              <template v-if="searching">搜索中…</template>
+              <template v-else>
+                找到 <b>{{ searchResults.length }}</b> 个知识点
+                <span class="sr-scope">· {{ searchScope === 'global' ? '全局搜索（所有目录）' : `仅当前目录「${currentDirName}」` }}</span>
+              </template>
+            </div>
+            <div v-if="searchError" class="sr-error">{{ searchError }}</div>
+            <ul v-else-if="!searching" class="sr-list">
+              <li v-for="r in searchResults" :key="r.id" class="sr-item" @click="goToResult(r)">
+                <div class="sr-title">
+                  <template v-for="(seg, i) in highlightSegments(r.name, searchTokens)" :key="i">
+                    <mark v-if="seg.hit">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template>
+                  </template>
+                </div>
+                <div class="sr-sub">
+                  <span class="sr-dir" :class="{ other: r.directory_id !== currentDirectoryId }">{{ r.directory_name }}</span>
+                  <span class="sr-type">{{ r.category || '概念' }}</span>
+                </div>
+                <div v-if="r.description" class="sr-desc">
+                  <template v-for="(seg, i) in highlightSegments(searchSnippet(r.description, searchTokens), searchTokens)" :key="i">
+                    <mark v-if="seg.hit">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template>
+                  </template>
+                </div>
+                <div v-else class="sr-desc empty">暂无描述</div>
+              </li>
+              <li v-if="!searchResults.length" class="sr-empty">
+                没有找到匹配的知识点<template v-if="searchScope === 'global'">（已搜索全部目录）</template><template v-else>（当前仅搜索「{{ currentDirName }}」）</template>
+                <div class="sr-empty-tip">试试更换关键词，或将搜索范围切换为「全局」</div>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <svg class="stage" :width="size.w" :height="size.h" :viewBox="`0 0 ${size.w} ${size.h}`">
         <defs>
           <marker id="g-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M 0 0 L 10 5 L 0 10 z" fill="#aeb7c4" />
@@ -839,9 +1207,9 @@ onBeforeUnmount(() => {
 
       <div v-else-if="!graph.nodes.length && !extracting" class="empty-state">
         <div class="empty-icon">◈</div>
-        <h3>还没有知识图谱</h3>
-        <p v-if="documents.length">点击上方「从资料抽取」，自动从已上传的课程资料中提取知识点与关系；也可以手动添加知识点。</p>
-        <p v-else>在「对话」页上传课程资料后即可自动抽取知识点与关系；也可以点击上方「＋ 知识点」手动开始绘制。</p>
+        <h3>目录「{{ currentDirName }}」还没有知识点</h3>
+        <p v-if="documents.length">点击上方「从资料抽取」，将知识点与关系抽取到当前目录；也可以点击「＋ 知识点」手动添加。</p>
+        <p v-else>请先到「对话」页上传课程资料后再抽取；也可以点击上方「＋ 知识点」手动添加，或切换左侧其它分类目录查看。</p>
       </div>
 
       <div v-if="extracting" class="busy">
@@ -871,8 +1239,11 @@ onBeforeUnmount(() => {
         <span class="cat-badge" :style="{ background: colorFor(selectedNode.category) }">{{ selectedNode.category || '概念' }}</span>
         <p class="d-desc">{{ selectedNode.description || '暂无描述，可点击下方「编辑」补充。' }}</p>
         <div class="d-meta">
-          来源：{{ selectedNode.source || '未知' }}
-          <span v-if="selectedNode.created_at"> · {{ selectedNode.created_at }}</span>
+          <div>所属目录：{{ dirName(selectedNode.directory_id) }}</div>
+          <div>
+            来源：{{ selectedNode.source || '未知' }}
+            <span v-if="selectedNode.created_at"> · {{ selectedNode.created_at }}</span>
+          </div>
         </div>
         <div class="d-section-title">关联关系（{{ selectedNodeEdges.length }}）</div>
         <ul class="rel-list">
@@ -921,6 +1292,7 @@ onBeforeUnmount(() => {
           <div v-if="toast.show" class="toast" :class="toast.kind">{{ toast.text }}</div>
         </transition>
       </div>
+      </div>
     </div>
 
     <!-- 新增 / 编辑弹窗 -->
@@ -932,16 +1304,22 @@ onBeforeUnmount(() => {
           <label class="field">名称
             <input v-model="modal.data.name" maxlength="24" placeholder="例如：卷积神经网络" @keydown.enter.prevent="submitModal" />
           </label>
-          <label class="field">分类
+          <label class="field">所属目录
+            <select v-model="modal.data.directory_id">
+              <option v-for="d in directories" :key="d.id" :value="d.id">{{ d.name }}{{ d.id === currentDirectoryId ? '（当前目录）' : '' }}</option>
+            </select>
+          </label>
+          <label class="field">类型（用于节点颜色标签）
             <input v-model="modal.data.category" list="g-cat-list" maxlength="16" placeholder="概念" />
             <datalist id="g-cat-list"><option v-for="c in CATEGORIES" :key="c" :value="c" /></datalist>
           </label>
           <label class="field">描述
             <textarea v-model="modal.data.description" rows="3" maxlength="400" placeholder="一句话解释该知识点（可选）"></textarea>
           </label>
+          <p v-if="modal.mode === 'edit' && modal.data.directory_id !== currentDirectoryId" class="form-hint warn">更换所属目录后，该知识点原有的关联关系将被移除（不同目录的知识点相互独立）。</p>
         </template>
 
-        <template v-else>
+        <template v-else-if="modal.type === 'edge'">
           <label class="field">起点（主体）
             <select v-model="modal.data.source_id">
               <option value="" disabled>请选择知识点</option>
@@ -958,7 +1336,14 @@ onBeforeUnmount(() => {
               <option v-for="n in graph.nodes" :key="n.id" :value="n.id">{{ n.name }}</option>
             </select>
           </label>
-          <p class="form-hint">方向：起点 ── 关系 ──▶ 终点。例如「深度学习」属于「机器学习」。</p>
+          <p class="form-hint">仅可连接当前目录「{{ currentDirName }}」内的知识点，不同目录相互独立。方向：起点 ── 关系 ──▶ 终点，例如「深度学习」属于「机器学习」。</p>
+        </template>
+
+        <template v-else>
+          <label class="field">目录名称
+            <input v-model="modal.data.name" maxlength="24" placeholder="例如：第一章 图像处理" @keydown.enter.prevent="submitModal" />
+          </label>
+          <p class="form-hint">每个分类目录拥有独立的知识点与关系，可随时重命名或删除。</p>
         </template>
 
         <p v-if="modal.error" class="form-error">{{ modal.error }}</p>
@@ -1052,6 +1437,226 @@ onBeforeUnmount(() => {
   background: #fffbeb;
   border-bottom: 1px solid #fde68a;
 }
+
+.g-curdir {
+  font-size: 12px;
+  color: #2563eb;
+  background: #eff6ff;
+  border: 1px solid #dbeafe;
+  padding: 2px 9px;
+  border-radius: 999px;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 分类目录侧栏 */
+.g-main { flex: 1; min-height: 0; display: flex; }
+.dir-sidebar {
+  width: 218px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #fff;
+  border-right: 1px solid #e6e8eb;
+}
+.dir-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 12px 8px 14px;
+}
+.dir-title { font-size: 12px; font-weight: 700; color: #64748b; letter-spacing: 0.04em; }
+.dir-add {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid #dbe0e7;
+  border-radius: 7px;
+  background: #fff;
+  color: #2563eb;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.dir-add:hover { background: #eff6ff; border-color: #bfdbfe; }
+.dir-list {
+  list-style: none;
+  margin: 0;
+  padding: 4px 8px;
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.dir-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 8px 8px 8px 9px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  font-size: 13px;
+  color: #475569;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.dir-item:hover { background: #f8fafc; }
+.dir-item.active { background: #eff6ff; color: #1d4ed8; font-weight: 600; border-color: #dbeafe; }
+.dir-ico { flex: none; color: #94a3b8; }
+.dir-item.active .dir-ico { color: #2563eb; }
+.dir-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dir-count {
+  flex: none;
+  min-width: 22px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 500;
+  color: #94a3b8;
+  background: #f1f5f9;
+  border-radius: 999px;
+  padding: 1px 7px;
+}
+.dir-item.active .dir-count { background: #dbeafe; color: #1d4ed8; }
+.dir-actions { display: none; flex: none; gap: 1px; }
+.dir-item:hover .dir-actions, .dir-item.active .dir-actions { display: inline-flex; }
+.dir-actions button {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.dir-actions button:hover { color: #1d4ed8; background: #dbeafe; }
+.dir-actions button:last-child:hover { color: #dc2626; background: #fee2e2; }
+.dir-foot {
+  padding: 9px 12px 11px;
+  font-size: 11px;
+  line-height: 1.65;
+  color: #94a3b8;
+  border-top: 1px solid #f1f5f9;
+}
+
+/* 关键词搜索 */
+.search-box {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  width: min(420px, calc(100% - 24px));
+  z-index: 4;
+}
+.search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px 5px 11px;
+  background: #fff;
+  border: 1px solid #dbe0e7;
+  border-radius: 12px;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.08);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.search-row:focus-within {
+  border-color: #93c5fd;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.12), 0 4px 14px rgba(15, 23, 42, 0.08);
+}
+.search-ico { flex: none; color: #94a3b8; }
+.search-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font: inherit;
+  font-size: 13.5px;
+  color: #1f2329;
+  padding: 5px 2px;
+}
+.search-input::placeholder { color: #a3adb9; }
+.search-scope {
+  flex: none;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  font: inherit;
+  font-size: 12px;
+  color: #475569;
+  outline: none;
+  cursor: pointer;
+}
+.search-scope:focus { border-color: #93c5fd; }
+.search-clear {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.search-clear:hover { background: #f1f5f9; color: #475569; }
+.search-panel {
+  margin-top: 7px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+  overflow: hidden;
+  cursor: default;
+}
+.sr-head {
+  padding: 9px 13px;
+  font-size: 12px;
+  color: #64748b;
+  background: #f8fafc;
+  border-bottom: 1px solid #eef2f6;
+}
+.sr-head b { color: #1d4ed8; }
+.sr-scope { color: #94a3b8; }
+.sr-list {
+  list-style: none;
+  margin: 0;
+  padding: 5px;
+  max-height: 340px;
+  overflow-y: auto;
+}
+.sr-item {
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.sr-item:hover { background: #eff6ff; border-color: #dbeafe; }
+.sr-title { font-size: 13.5px; font-weight: 600; color: #1f2937; line-height: 1.45; word-break: break-word; }
+.sr-sub { margin-top: 3px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11px; color: #94a3b8; }
+.sr-dir { background: #f1f5f9; color: #475569; padding: 1px 7px; border-radius: 6px; }
+.sr-dir.other { background: #fef3c7; color: #92400e; }
+.sr-type { color: #94a3b8; }
+.sr-desc { margin-top: 4px; font-size: 12px; color: #64748b; line-height: 1.6; word-break: break-word; }
+.sr-desc.empty { color: #b0b8c4; font-style: italic; }
+.search-panel mark { background: #fde68a; color: inherit; border-radius: 3px; padding: 0 1px; }
+.sr-empty { padding: 20px 12px; text-align: center; font-size: 12.5px; color: #94a3b8; line-height: 1.7; }
+.sr-empty-tip { margin-top: 4px; font-size: 11.5px; color: #b0b8c4; }
+.sr-error { padding: 14px; font-size: 12.5px; color: #b91c1c; }
 
 /* 舞台 */
 .stage-wrap {
@@ -1174,10 +1779,12 @@ onBeforeUnmount(() => {
 
 .stage-tip {
   position: absolute;
-  left: 12px;
-  top: 10px;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-55%);
   font-size: 11px;
   color: #94a3b8;
+  white-space: nowrap;
   pointer-events: none;
   user-select: none;
 }
@@ -1304,7 +1911,7 @@ onBeforeUnmount(() => {
 .ep-arrow { font-size: 12px; color: #64748b; }
 
 /* Toast */
-.toast-wrap { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); z-index: 5; pointer-events: none; }
+.toast-wrap { position: absolute; bottom: 46px; left: 50%; transform: translateX(-50%); z-index: 5; pointer-events: none; }
 .toast {
   padding: 8px 16px;
   border-radius: 10px;
@@ -1365,6 +1972,7 @@ onBeforeUnmount(() => {
 }
 .field input:focus, .field select:focus, .field textarea:focus { border-color: #3b82f6; background: #fff; }
 .form-hint { margin: -4px 0 10px; font-size: 11.5px; color: #94a3b8; line-height: 1.6; }
+.form-hint.warn { color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 7px 9px; margin-top: 0; }
 .form-error {
   margin: 8px 0 0;
   font-size: 12.5px;
@@ -1377,9 +1985,13 @@ onBeforeUnmount(() => {
 .confirm-text { margin: 0 0 18px; font-size: 13.5px; line-height: 1.7; color: #475569; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 
-@media (max-width: 720px) {
+@media (max-width: 760px) {
+  .dir-sidebar { width: 170px; }
+  .dir-foot { display: none; }
+  .dir-actions { display: inline-flex; }
+  .g-curdir { display: none; }
   .detail-card { width: calc(100% - 24px); max-height: 52%; top: auto; bottom: 12px; right: 12px; }
   .stage-tip { display: none; }
-  .zoom-ctrls { bottom: auto; top: 10px; }
+  .zoom-ctrls { bottom: auto; top: 62px; }
 }
 </style>

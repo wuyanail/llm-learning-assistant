@@ -11,9 +11,29 @@ export const upload = (file) => {
 }
 
 // ---------------- 知识图谱 ----------------
-export const getGraph = () => http.get('/api/graph')
-export const extractGraph = (source = null) => http.post('/api/graph/extract', { source })
-export const clearGraph = () => http.delete('/api/graph')
+// directoryId 为空时后端默认返回首个目录；每个目录的知识点与关系相互独立
+export const getGraph = (directoryId) =>
+  http.get('/api/graph', { params: directoryId ? { directory_id: directoryId } : {} })
+
+export const extractGraph = (source = null, directoryId = null) =>
+  http.post('/api/graph/extract', { source, directory_id: directoryId || null })
+
+export const clearGraph = (directoryId) =>
+  http.delete('/api/graph', { params: directoryId ? { directory_id: directoryId } : {} })
+
+// 关键词搜索：传 directoryId 仅搜索当前目录，不传则全局搜索所有目录
+export const searchGraph = (q, directoryId = null) =>
+  http.get('/api/graph/search', {
+    params: directoryId ? { q, directory_id: directoryId } : { q },
+  })
+
+// 分类目录
+export const listDirectories = () => http.get('/api/graph/directories')
+export const createDirectory = (name) => http.post('/api/graph/directories', { name })
+export const renameDirectory = (id, name) => http.put(`/api/graph/directories/${id}`, { name })
+export const deleteDirectory = (id, cascade = false) =>
+  http.delete(`/api/graph/directories/${id}`, { params: cascade ? { cascade: 'true' } : {} })
+
 export const createNode = (payload) => http.post('/api/graph/nodes', payload)
 export const updateNode = (id, payload) => http.put(`/api/graph/nodes/${id}`, payload)
 export const deleteNode = (id) => http.delete(`/api/graph/nodes/${id}`)

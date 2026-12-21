@@ -121,17 +121,27 @@ EMBEDDING_MOCK=false
 
 在页面顶部切换到「知识图谱」标签即可使用：
 
-- **自动抽取**：上传课程资料后，点击「从资料抽取」可选择「全部资料」或某一份资料。系统抽取知识点（名称、分类、描述）及有向关系（包含、属于、组成、基于、依赖、使用、相关等），并合并进现有图谱（重复执行不会产生重复节点/关系）。
+- **自动抽取**：上传课程资料后，点击「从资料抽取」可选择「全部资料」或某一份资料。系统抽取知识点（名称、类型、描述）及有向关系（包含、属于、组成、基于、依赖、使用、相关等），并合并进**当前选中的分类目录**（重复执行不会产生重复节点/关系）。
   - 配置了真实大模型（`LLM_MOCK=false` 且填写 `LLM_API_KEY`）时：由大模型阅读资料并按 JSON 结构抽取，关系更丰富、更准确；
   - 未配置或接口异常时：自动回退到**离线规则抽取**（识别标题层级、定义句「X 是/指/称为…」、「包含/由…组成」列举项、常见关系动词等），无需任何外部服务即可演示。
-- **浏览**：力导向布局自动排布，支持拖拽节点、拖动空白平移、滚轮/按钮缩放、适应窗口；节点大小反映关联数量，颜色区分分类，箭头表示关系方向。
-- **查看详情**：点击节点可看描述、来源与所有关联关系，并可直接「向 AI 提问」跳回对话页提问；点击关系可看起止知识点。
+- **浏览**：力导向布局自动排布，支持拖拽节点、拖动空白平移、滚轮/按钮缩放、适应窗口；节点大小反映关联数量，颜色区分类型，箭头表示关系方向。
+- **查看详情**：点击节点可看描述、所属目录、来源与所有关联关系，并可直接「向 AI 提问」跳回对话页提问；点击关系可看起止知识点。
+- **关键词搜索**：图谱画布左上角的搜索框支持按知识点**名称、描述、类型**进行关键词搜索（空格分隔多个关键词为 AND 语义，不区分大小写），命中的关键词会高亮显示，并在结果中标注所属目录、类型与描述摘要。
+  - 搜索范围可选「**当前目录**」（默认，只搜索当前选中目录）或「**全局**」（搜索所有分类目录）；
+  - 点击搜索结果会自动选中该知识点；若结果位于其它目录，会自动切换到对应目录并定位高亮该知识点。
+- **分类目录（可自定义）**：左侧「分类目录」栏列出所有目录及各自知识点数量，支持「＋」新建、✎ 重命名、× 删除（删除非空目录需确认，会级联删除该目录下的知识点与关系；至少保留一个目录）。不同目录相互独立：
+  - 每个知识点属于一个目录，切换目录只会展示该目录自己的知识点与关系图谱；
+  - 同一名称的知识点可以分别存在于不同目录，互不影响；
+  - 关系只能建立在同一目录内的知识点之间，跨目录不可连边；
+  - 抽取、新增知识点、新增关系、清空、重新布局等操作均作用于当前选中的目录；
+  - 在知识点的「编辑」弹窗中可修改所属目录（移动知识点）；移动后其原有关联关系会被移除，以保证目录独立性（弹窗中有提示）。
+  - 首次升级时旧版图谱会自动迁移到「默认目录」，数据不会丢失。
 - **人工修改**：
-  - 「＋ 知识点」新增、编辑弹窗修改名称/分类/描述、删除（会同时删除其关联关系）；
+  - 「＋ 知识点」新增、编辑弹窗修改名称/所属目录/类型/描述、删除（会同时删除其关联关系）；
   - 「＋ 关系」新增有向关系（起点、关系名称、终点，关系名称支持自定义）、在关系详情中编辑或删除；
   - 节点详情面板中也可直接删除单条关联关系；
-  - 「清空」可清空整张图谱；「重新布局」重新排布。
-- 数据持久化在 `backend/data/store/graph.sqlite3`，与向量库 `knowledge.sqlite3` 相互独立。
+  - 「清空」可清空当前目录；「重新布局」重新排布。
+- 数据持久化在 `backend/data/store/graph.sqlite3`（directories / nodes / edges 三张表），与向量库 `knowledge.sqlite3` 相互独立。
 
 ## API 概览
 
@@ -142,13 +152,18 @@ EMBEDDING_MOCK=false
 | POST | `/api/documents/upload` | 上传 PDF/DOCX/TXT（multipart 字段 `file`） |
 | POST | `/api/qa/ask` | 提问（JSON：`{"question": "..."}`），返回 `answer` 与 `sources` |
 | POST | `/api/qa/ask/stream` | 流式提问（SSE：`sources` → `token`… → `done`） |
-| GET | `/api/graph` | 获取知识图谱（`nodes`、`edges`）及可用于抽取的 `documents` |
-| POST | `/api/graph/extract` | 从资料抽取并合并（JSON：`{"source": null}` 表示全部资料，或指定文件名） |
-| DELETE | `/api/graph` | 清空知识图谱 |
-| POST | `/api/graph/nodes` | 新增知识点（`name`、`description`、`category`） |
-| PUT | `/api/graph/nodes/{id}` | 修改知识点 |
+| GET | `/api/graph` | 获取知识图谱；`?directory_id=<id>` 指定分类目录（省略则返回默认首个目录），响应含 `nodes`、`edges`、`directories`、`directory_id`、`documents` |
+| GET | `/api/graph/search` | 知识点关键词搜索：`?q=关键词&directory_id=<id>` 仅搜索该目录；省略 `directory_id` 则全局搜索所有目录 |
+| GET | `/api/graph/directories` | 列出所有分类目录及各自的知识点/关系数量 |
+| POST | `/api/graph/directories` | 新建分类目录（JSON：`{"name": "..."}`），返回新目录及其空图谱 |
+| PUT | `/api/graph/directories/{id}` | 重命名分类目录（JSON：`{"name": "..."}`） |
+| DELETE | `/api/graph/directories/{id}` | 删除分类目录；非空目录需 `?cascade=true` 确认级联删除，至少保留一个目录 |
+| POST | `/api/graph/extract` | 从资料抽取并合并（JSON：`{"source": null, "directory_id": null}`；`source` 为空表示全部资料，`directory_id` 指定目标目录，缺省为首个目录） |
+| DELETE | `/api/graph` | 清空图谱；`?directory_id=<id>` 仅清空该目录，省略则清空所有目录内容（保留目录） |
+| POST | `/api/graph/nodes` | 新增知识点（`name`、`description`、`category`、`directory_id`） |
+| PUT | `/api/graph/nodes/{id}` | 修改知识点（含 `directory_id` 可移动到其它目录，返回 `removed_edges`） |
 | DELETE | `/api/graph/nodes/{id}` | 删除知识点（级联删除其关系） |
-| POST | `/api/graph/edges` | 新增关系（`source_id`、`target_id`、`relation`） |
+| POST | `/api/graph/edges` | 新增关系（`source_id`、`target_id`、`relation`；两个节点须在同一目录） |
 | PUT | `/api/graph/edges/{id}` | 修改关系 |
 | DELETE | `/api/graph/edges/{id}` | 删除关系 |
 | GET | `/docs` | Swagger 接口文档 |
