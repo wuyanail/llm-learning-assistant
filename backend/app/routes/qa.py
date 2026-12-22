@@ -4,10 +4,11 @@ from __future__ import annotations
 import json
 import re
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from app.auth import current_user
 from app.config import get_settings
 from app.embedding import get_embedder
 from app.llm import answer_question, stream_answer
@@ -41,7 +42,8 @@ def _retrieve(question: str) -> tuple[list[str], list[dict]]:
 
 
 @router.post("/qa/ask")
-def ask(req: AskRequest) -> dict:
+def ask(req: AskRequest, request: Request) -> dict:
+    current_user(request)  # 同时绑定本次调用归属的用户
     question = (req.question or "").strip()
     if not question:
         raise HTTPException(status_code=400, detail="问题不能为空")
@@ -62,17 +64,22 @@ def _cited_sources(answer: str, sources: list[dict]) -> list[dict]:
 
 
 @router.post("/qa/ask/stream")
-def ask_stream(req: AskRequest) -> StreamingResponse:
+def ask_stream(req: AskRequest, request: Request) -> StreamingResponse:
+    user = current_user(request)
     question = (req.question or "").strip()
     if not question:
         raise HTTPException(status_code=400, detail="问题不能为空")
     documents, sources = _retrieve(question)
 
     def gen():
-        yield _sse({"type": "sources", "sources": sources})
+        # 流式生成器在线程池中逐块恢复（跨上下文），因此把用户显式传给计量记录；
         # 资料只是可选增强：无论是否有资料，都走同一套通用 AI 回答（模型可忽略无关资料）
+        yield _sse({"type": "sources", "sources": sources})
         chunks: list[str] = []
-        for chunk in stream_answer(question, documents, history=req.history):
+        for chunk in stream_answer(
+            question, documents, history=req.history,
+            user_id=user.get("id") or "", username=user.get("username") or "",
+        ):
             chunks.append(chunk)
             yield _sse({"type": "token", "content": chunk})
         # 结束后补发筛选后的来源：只保留回答中真正引用到的 [来源N]，没有引用则为空

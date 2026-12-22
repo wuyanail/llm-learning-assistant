@@ -157,7 +157,7 @@ try:
     fake = json.dumps(huge, ensure_ascii=False)
     captured = {}
 
-    def fake_chat(messages, settings=None, temperature=0.2):
+    def fake_chat(messages, settings=None, temperature=0.2, **kwargs):
         captured["messages"] = messages
         return "```json\n" + fake + "\n```"
 

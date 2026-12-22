@@ -157,6 +157,7 @@ def _grade_subjective_batch_with_llm(batch: list[tuple[int, dict, str]], setting
         settings=settings,
         temperature=0.0,
         timeout=_LLM_TIMEOUT,
+        scene="exam_grade",
     )
     items = _parse_json_items(raw)
     if not items:

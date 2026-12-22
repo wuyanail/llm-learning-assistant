@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     embedding_mock: bool = True
     embedding_dim: int = 384
 
+    # 监控与成本统计（仅超级管理员可看）；单价：每百万 token 的费用，币种自定义
+    llm_input_price_per_million: float = 0.0
+    llm_output_price_per_million: float = 0.0
+    embedding_price_per_million: float = 0.0
+    cost_currency: str = "¥"
+
     # 账号与权限（登录默认开启；测试/本地演示可设 AUTH_REQUIRED=false 跳过登录）
     auth_required: bool = True
     admin_username: str = "admin"

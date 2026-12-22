@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.auth import install_auth_middleware
 from app.config import get_settings
 from app.routes import auth as auth_routes
-from app.routes import chats, documents, exams, explain, graph, health, profile, qa, question_bank
+from app.routes import chats, documents, exams, explain, graph, health, monitoring, profile, qa, question_bank
 
 app = FastAPI(title=get_settings().app_name)
 
@@ -19,6 +19,7 @@ app.add_middleware(
 app.include_router(auth_routes.router, prefix="/api", tags=["auth"])
 app.include_router(chats.router, prefix="/api", tags=["chats"])
 app.include_router(profile.router, prefix="/api", tags=["profile"])
+app.include_router(monitoring.router, prefix="/api", tags=["monitoring"])
 app.include_router(health.router, tags=["health"])
 app.include_router(documents.router, prefix="/api", tags=["documents"])
 app.include_router(qa.router, prefix="/api", tags=["qa"])

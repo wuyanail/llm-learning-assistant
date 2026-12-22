@@ -220,6 +220,7 @@ def _generate_with_llm(ctx: dict, s: Settings) -> dict | None:
         ],
         settings=s,
         temperature=0.25,
+        scene="explain",
     )
     data = _parse_json(raw)
     if not data:

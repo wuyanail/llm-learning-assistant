@@ -101,7 +101,7 @@ def fake_parse_book(path, answer_mode=False):
     return {"pdf_pages": 1, "chapters": json.loads(json.dumps(chapters))}
 
 
-def fake_ai_chat(messages, settings=None, temperature=0.1, timeout=90.0):
+def fake_ai_chat(messages, settings=None, temperature=0.1, timeout=90.0, **kwargs):
     _fake_ai_calls["n"] += 1
     req = messages[1]["content"]
     idxs = [int(x) for x in re.findall(r"index=(\d+)", req)]

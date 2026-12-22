@@ -4,8 +4,9 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 
+from app.auth import current_user
 from app.chunker import chunk_text
 from app.config import get_settings
 from app.embedding import get_embedder
@@ -16,7 +17,8 @@ router = APIRouter()
 
 
 @router.post("/documents/upload")
-async def upload_document(file: UploadFile = File(...)) -> dict:
+async def upload_document(request: Request, file: UploadFile = File(...)) -> dict:
+    current_user(request)
     s = get_settings()
     ext = Path(file.filename or "").suffix.lower()
     if ext not in SUPPORTED_EXTS:

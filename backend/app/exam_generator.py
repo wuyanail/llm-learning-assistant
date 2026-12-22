@@ -181,6 +181,7 @@ def _call_llm_items(system_prompt: str, user_prompt: str, settings: Settings) ->
         settings=settings,
         temperature=0.3,
         timeout=_LLM_TIMEOUT,
+        scene="exam_generate",
     )
     items = _parse_json_items(raw)
     if items is None:

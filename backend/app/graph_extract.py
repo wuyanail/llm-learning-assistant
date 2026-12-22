@@ -98,6 +98,7 @@ def _extract_llm(text: str, s: Settings, existing_names: list[str] | None = None
             ],
             settings=s,
             temperature=0,
+            scene="graph_extract",
         )
         data = _parse_json(raw) or {}
 

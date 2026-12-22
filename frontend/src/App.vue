@@ -8,6 +8,7 @@ import AuthView from './components/AuthView.vue'
 import AdminView from './components/AdminView.vue'
 import AccountView from './components/AccountView.vue'
 import PersonalView from './components/PersonalView.vue'
+import MonitoringView from './components/MonitoringView.vue'
 import GraphView from './components/GraphView.vue'
 import ExamView from './components/ExamView.vue'
 import QuestionBankView from './components/QuestionBankView.vue'
@@ -18,6 +19,7 @@ const userMenuOpen = ref(false)
 const currentUser = ref(null)
 const authLoading = ref(true)
 const isAdmin = computed(() => currentUser.value?.role === 'admin')
+const isSuperAdmin = computed(() => isAdmin.value && currentUser.value?.is_super_admin === true)
 const userInitial = computed(() => (currentUser.value?.display_name || currentUser.value?.username || 'U').slice(0, 1).toUpperCase())
 const pwdModal = ref(false)
 const pwdError = ref('')
@@ -26,7 +28,7 @@ const pwdForm = reactive({ old_password: '', new_password: '', confirm: '' })
 const canCancelOwn = computed(() => currentUser.value?.role === 'admin' && !currentUser.value?.is_super_admin)
 const pageTitle = computed(() => ({
   chat: '对话', graph: '知识图谱', bank: '题目仓库', exam: '模拟考试', admin: '系统管理',
-  profile: '个人信息', account: '账户管理',
+  profile: '个人信息', account: '账户管理', monitoring: '监控与成本',
 }[tab.value] || '对话'))
 const cancelModal = ref(false)
 const cancelPassword = ref('')
@@ -409,6 +411,10 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           <span>系统管理</span>
         </button>
+        <button v-if="isSuperAdmin" class="tab side-tab" :class="{ active: tab === 'monitoring' }" @click="selectTab('monitoring')">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2.5-7 5 14 2.5-7H21"/></svg>
+          <span>监控与成本</span>
+        </button>
       </nav>
 
       <div v-if="tab === 'chat'" class="chat-history">
@@ -515,6 +521,7 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
     <QuestionBankView v-if="tab === 'bank'" :user="currentUser" />
     <ExamView v-if="tab === 'exam'" />
     <AdminView v-if="tab === 'admin' && isAdmin" :user="currentUser" @cancel-own="openCancelModal" />
+    <MonitoringView v-if="tab === 'monitoring' && isSuperAdmin" />
     <PersonalView v-if="tab === 'profile'" />
     <AccountView v-if="tab === 'account'" :user="currentUser" @open-password="openPwdModal" @cancel-account="openCancelModal" />
 

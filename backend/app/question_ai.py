@@ -91,6 +91,7 @@ def organize_unresolved(items: list[dict], settings: Settings, store, use_ai: bo
                 settings=settings,
                 temperature=0.1,
                 timeout=90.0,
+                scene="question_ai",
             )
             parsed = _parse_json_items(raw)
         except Exception:

@@ -4,11 +4,13 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import time
 from functools import lru_cache
 
 import httpx
 
 from app.config import get_settings
+from app.usage_store import record_usage_event
 
 _TOKEN_RE = re.compile(r"[\w\u4e00-\u9fff]+")
 
@@ -28,18 +30,54 @@ def mock_embed(texts: list[str], dim: int) -> list[list[float]]:
     return out
 
 
-def api_embed(texts: list[str], base: str, key: str, model: str) -> list[list[float]]:
+def _estimate_embedding_tokens(texts: list[str]) -> int:
+    value = "".join(str(t or "") for t in texts)
+    if not value:
+        return 0
+    cjk = sum(1 for ch in value if "\u3000" <= ch <= "\u9fff")
+    other = len(value) - cjk
+    return max(1, int(cjk + other / 4 + 0.5))
+
+
+def api_embed(texts: list[str], base: str, key: str, model: str, scene: str = "embedding") -> list[list[float]]:
     url = base.rstrip("/") + "/embeddings"
-    resp = httpx.post(
-        url,
-        headers={"Authorization": f"Bearer {key}"},
-        json={"model": model, "input": texts},
-        timeout=60,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    items = sorted(data["data"], key=lambda x: x["index"])
-    return [it["embedding"] for it in items]
+    started = time.perf_counter()
+    data = None
+    success = False
+    err_text = ""
+    try:
+        resp = httpx.post(
+            url,
+            headers={"Authorization": f"Bearer {key}"},
+            json={"model": model, "input": texts},
+            timeout=60,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        items = sorted(data["data"], key=lambda x: x["index"])
+        success = True
+        return [it["embedding"] for it in items]
+    except Exception as e:
+        err_text = f"{type(e).__name__}: {e}"
+        raise
+    finally:
+        elapsed = int(round((time.perf_counter() - started) * 1000))
+        u = data.get("usage") if isinstance(data, dict) else None
+        if isinstance(u, dict):
+            total = int(u.get("total_tokens", u.get("prompt_tokens", 0)) or 0)
+            prompt = int(u.get("prompt_tokens", total) or 0)
+            usage_estimated = False
+        else:
+            total = 0
+            prompt = 0
+            usage_estimated = True
+        if success and total == 0 and prompt == 0:
+            total = prompt = _estimate_embedding_tokens(texts)
+            usage_estimated = True
+        record_usage_event(
+            call_type="embedding", scene=scene, model=model, prompt_tokens=prompt, completion_tokens=0,
+            total_tokens=total, estimated=usage_estimated, success=success, duration_ms=elapsed, error=err_text,
+        )
 
 
 class Embedder:
