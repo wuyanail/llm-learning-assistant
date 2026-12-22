@@ -1,7 +1,7 @@
 <script setup>
 import { ref, reactive, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import {
-  health, askStream, upload, getAuthMe, logoutAccount, changeOwnPassword,
+  health, askStream, upload, getAuthMe, logoutAccount, changeOwnPassword, cancelOwnAccount,
 } from './api'
 import AuthView from './components/AuthView.vue'
 import AdminView from './components/AdminView.vue'
@@ -18,6 +18,11 @@ const pwdModal = ref(false)
 const pwdError = ref('')
 const pwdBusy = ref(false)
 const pwdForm = reactive({ old_password: '', new_password: '', confirm: '' })
+const canCancelOwn = computed(() => currentUser.value?.role === 'admin' && !currentUser.value?.is_super_admin)
+const cancelModal = ref(false)
+const cancelPassword = ref('')
+const cancelError = ref('')
+const cancelBusy = ref(false)
 
 const messages = ref([]) // { id, role: 'user'|'assistant'|'system'|'typing', content, sources?, time }
 const input = ref('')
@@ -200,6 +205,32 @@ async function saveOwnPassword() {
   }
 }
 
+function openCancelModal() {
+  cancelPassword.value = ''
+  cancelError.value = ''
+  cancelModal.value = true
+}
+
+async function doCancelOwnAccount() {
+  if (cancelBusy.value) return
+  cancelError.value = ''
+  if (!cancelPassword.value) { cancelError.value = '请输入当前密码以确认注销'; return }
+  cancelBusy.value = true
+  try {
+    await cancelOwnAccount(cancelPassword.value)
+    cancelModal.value = false
+    localStorage.removeItem('llm_auth_token')
+    currentUser.value = null
+    tab.value = 'chat'
+    messages.value = []
+    pwdModal.value = false
+  } catch (e) {
+    cancelError.value = e.response?.data?.detail || e.message || '注销失败'
+  } finally {
+    cancelBusy.value = false
+  }
+}
+
 onMounted(async () => {
   window.addEventListener('llm-auth-expired', handleAuthExpired)
   await Promise.all([loadAuth(), checkHealth()])
@@ -242,6 +273,7 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
           </span>
         </div>
         <button class="ghost" @click="openPwdModal">修改密码</button>
+        <button v-if="canCancelOwn" class="ghost cancel-account-btn" title="注销当前管理员账号（停用并退出登录）" @click="openCancelModal">注销账号</button>
         <button class="ghost" @click="doLogout">退出</button>
       </div>
     </header>
@@ -280,7 +312,7 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
     <GraphView v-if="tab === 'graph'" :user="currentUser" @ask="askAbout" />
     <QuestionBankView v-if="tab === 'bank'" :user="currentUser" />
     <ExamView v-if="tab === 'exam'" />
-    <AdminView v-if="tab === 'admin' && isAdmin" />
+    <AdminView v-if="tab === 'admin' && isAdmin" :user="currentUser" @cancel-own="openCancelModal" />
 
     <footer v-show="tab === 'chat'" class="inputbar">
       <button class="icon-btn" title="上传课程资料（PDF / Word / PPT / TXT / MD）" :disabled="uploading" @click="triggerUpload">
@@ -300,6 +332,20 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
         <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
       </button>
     </footer>
+  </div>
+
+  <!-- 管理员自行注销账号 -->
+  <div v-if="cancelModal" class="pwd-overlay" @click.self="cancelModal = false">
+    <div class="pwd-modal">
+      <h3>注销管理员账号</h3>
+      <p>注销后账号将被停用并立即退出登录，无法再次登录；如需恢复或彻底删除账号，请联系初始超级管理员。当前超级管理员不可注销。</p>
+      <label class="pwd-field"><span>请输入当前密码确认注销</span><input v-model="cancelPassword" type="password" autocomplete="current-password" maxlength="128" @keyup.enter="doCancelOwnAccount" /></label>
+      <div v-if="cancelError" class="pwd-error">{{ cancelError }}</div>
+      <div class="pwd-actions">
+        <button class="ghost" :disabled="cancelBusy" @click="cancelModal = false">取消</button>
+        <button class="pwd-save cancel-save" :disabled="cancelBusy" @click="doCancelOwnAccount">{{ cancelBusy ? '正在注销…' : '确认注销账号' }}</button>
+      </div>
+    </div>
   </div>
 
   <!-- 修改自己的登录密码 -->

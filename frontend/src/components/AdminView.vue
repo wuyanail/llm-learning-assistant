@@ -6,6 +6,11 @@ import {
   listAdminGraphShares, reviewAdminGraphShare,
 } from '../api'
 
+const props = defineProps({ user: { type: Object, default: null } })
+const emit = defineEmits(['cancel-own'])
+const isSuperAdmin = computed(() => props.user?.is_super_admin === true)
+const selfId = computed(() => props.user?.id || '')
+
 const active = ref('users')
 const loading = ref(false)
 const error = ref('')
@@ -28,6 +33,17 @@ const pwError = ref('')
 
 const pendingSubs = computed(() => submissions.value.filter((s) => s.status === 'pending').length)
 const pendingShares = computed(() => shares.value.filter((s) => s.share_status === 'pending').length)
+
+function canResetPassword(u) {
+  if (u.role === 'admin' && u.id !== selfId.value) return isSuperAdmin.value
+  return true
+}
+
+function canDeleteUser(u) {
+  if (u.is_super_admin || u.id === selfId.value) return false
+  if (u.role === 'admin') return isSuperAdmin.value
+  return true
+}
 
 function errMsg(e) {
   return e?.response?.data?.detail || e?.message || '请求失败'
@@ -72,11 +88,13 @@ async function refreshAll() {
 async function createUser() {
   error.value = ''
   if (!newUser.username.trim() || !newUser.password) { fail('请填写用户名和初始密码'); return }
+  if (newUser.role === 'admin' && !isSuperAdmin.value) { fail('只有超级管理员（初始管理员）可以创建管理员账号'); return }
+  const creatingRole = newUser.role
   try {
     const r = await createAuthUser({ ...newUser, username: newUser.username.trim(), display_name: newUser.display_name.trim() })
     users.value = r.data.users || []
     newUser.username = ''; newUser.password = ''; newUser.display_name = ''; newUser.role = 'user'
-    flash('已创建用户')
+    flash(creatingRole === 'admin' ? '已创建管理员账号' : '已创建用户')
   } catch (e) { fail(e) }
 }
 
@@ -165,13 +183,19 @@ onMounted(refreshAll)
     <!-- 用户管理 -->
     <section v-if="active === 'users'" class="admin-panel">
       <div class="panel-head">
-        <div><h3>账号列表</h3><p>所有账号由管理员创建：初始管理员可在此新建新的管理员或普通用户账号，并停用/启用账号、调整角色、重置密码；至少保留一个启用管理员。</p></div>
+        <div>
+          <h3>账号列表</h3>
+          <p>初始管理员是唯一的超级管理员，可创建管理员或普通用户账号。管理员账号不可转为普通用户，也不可停用；管理员可自行「注销账号」，或由超级管理员删除。普通用户可由管理员停用/启用、重置密码或删除。</p>
+        </div>
       </div>
       <div class="create-user-row">
         <input v-model="newUser.username" type="text" placeholder="新用户名（2~24 位）" maxlength="24" />
         <input v-model="newUser.display_name" type="text" placeholder="显示名称（可选）" maxlength="30" />
         <input v-model="newUser.password" type="password" placeholder="初始密码（≥6 位）" maxlength="128" />
-        <select v-model="newUser.role"><option value="user">普通用户</option><option value="admin">管理员</option></select>
+        <select v-model="newUser.role">
+          <option value="user">普通用户</option>
+          <option v-if="isSuperAdmin" value="admin">管理员</option>
+        </select>
         <button class="btn primary small" @click="createUser">＋ 创建账号</button>
       </div>
       <div class="admin-table-wrap">
@@ -185,10 +209,17 @@ onMounted(refreshAll)
               <td><span class="pill" :class="u.active ? 'green' : 'gray'">{{ u.active ? '启用' : '已停用' }}</span></td>
               <td class="muted">{{ u.created_at }}</td>
               <td class="row-actions">
-                <button class="mini" :disabled="roleBusy === u.id" @click="patchUser(u, { role: u.role === 'admin' ? 'user' : 'admin' }, u.role === 'admin' ? '已降为普通用户' : '已设为管理员')">{{ u.role === 'admin' ? '设为普通用户' : '设为管理员' }}</button>
-                <button class="mini" :disabled="roleBusy === u.id" @click="patchUser(u, { active: !u.active }, u.active ? '账号已停用' : '账号已启用')">{{ u.active ? '停用' : '启用' }}</button>
-                <button class="mini" @click="openResetPassword(u)">重置密码</button>
-                <button class="mini" @click="removeUser(u)">删除</button>
+                <template v-if="u.role === 'admin'">
+                  <button v-if="canResetPassword(u)" class="mini" @click="openResetPassword(u)">重置密码</button>
+                  <button v-if="u.id === selfId && !u.is_super_admin" class="mini" @click="emit('cancel-own')">注销账号</button>
+                  <button v-if="canDeleteUser(u)" class="mini" @click="removeUser(u)">删除</button>
+                  <span v-if="u.is_super_admin && u.id !== selfId" class="muted">仅超级管理员本人可管理</span>
+                </template>
+                <template v-else>
+                  <button class="mini" :disabled="roleBusy === u.id" @click="patchUser(u, { active: !u.active }, u.active ? '账号已停用' : '账号已启用')">{{ u.active ? '停用' : '启用' }}</button>
+                  <button class="mini" @click="openResetPassword(u)">重置密码</button>
+                  <button class="mini" @click="removeUser(u)">删除</button>
+                </template>
               </td>
             </tr>
           </tbody>

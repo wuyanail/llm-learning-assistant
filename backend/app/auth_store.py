@@ -54,10 +54,14 @@ class AuthStore:
                 "password_hash TEXT NOT NULL,"
                 "password_salt TEXT NOT NULL,"
                 "role TEXT NOT NULL DEFAULT 'user',"
+                "is_super_admin INTEGER NOT NULL DEFAULT 0,"
                 "active INTEGER NOT NULL DEFAULT 1,"
                 "created_at TEXT NOT NULL"
                 ")"
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            if "is_super_admin" not in cols:
+                conn.execute("ALTER TABLE users ADD COLUMN is_super_admin INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS sessions ("
                 "token_hash TEXT PRIMARY KEY,"
@@ -71,35 +75,51 @@ class AuthStore:
     @staticmethod
     def _public(row: sqlite3.Row | dict) -> dict:
         d = dict(row)
+        is_super = bool(d.get("is_super_admin"))
+        role = d.get("role") or "user"
         return {
             "id": d["id"],
             "username": d["username"],
             "display_name": d.get("display_name") or d["username"],
-            "role": d.get("role") or "user",
-            "role_label": "管理员" if (d.get("role") == "admin") else "普通用户",
+            "role": role,
+            "is_super_admin": is_super,
+            "role_label": "超级管理员" if is_super else ("管理员" if role == "admin" else "普通用户"),
             "active": bool(d.get("active", 1)),
             "created_at": d.get("created_at") or "",
         }
 
     def ensure_admin(self, username: str, password: str) -> dict:
+        """确保系统有且仅有一个“超级管理员”（初始管理员），旧数据自动标记最早的 admin。"""
         username = (username or "admin").strip() or "admin"
         password = password or "admin123456"
         with self._lock, self._connect() as conn:
-            admin = conn.execute("SELECT * FROM users WHERE role = 'admin' ORDER BY created_at, rowid LIMIT 1").fetchone()
+            super_row = conn.execute(
+                "SELECT * FROM users WHERE role='admin' AND is_super_admin=1 ORDER BY created_at, rowid LIMIT 1"
+            ).fetchone()
+            if super_row:
+                # 防御：异常情况下只保留最早的超级管理员
+                conn.execute(
+                    "UPDATE users SET is_super_admin=0 WHERE is_super_admin=1 AND id<>?",
+                    (super_row["id"],),
+                )
+                return self._public(super_row)
+            admin = conn.execute("SELECT * FROM users WHERE role='admin' ORDER BY created_at, rowid LIMIT 1").fetchone()
             if admin:
-                return self._public(admin)
+                conn.execute("UPDATE users SET is_super_admin=1, active=1 WHERE id=?", (admin["id"],))
+                row = conn.execute("SELECT * FROM users WHERE id=?", (admin["id"],)).fetchone()
+                return self._public(row)
             existing = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
             if existing:
-                # 用户名已被占用则提升为管理员，避免无管理员可用
-                conn.execute("UPDATE users SET role='admin', active=1 WHERE id=?", (existing["id"],))
+                # 用户名已被占用则提升为超级管理员，避免无管理员可用
+                conn.execute("UPDATE users SET role='admin', is_super_admin=1, active=1 WHERE id=?", (existing["id"],))
                 row = conn.execute("SELECT * FROM users WHERE id=?", (existing["id"],)).fetchone()
                 return self._public(row)
             salt = secrets.token_bytes(16)
             uid = "u_" + uuid.uuid4().hex[:10]
             conn.execute(
-                "INSERT INTO users (id, username, display_name, password_hash, password_salt, role, active, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (uid, username, "系统管理员", _hash_password(password, salt), salt.hex(), "admin", 1, _now_iso()),
+                "INSERT INTO users (id, username, display_name, password_hash, password_salt, role, is_super_admin, active, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (uid, username, "系统管理员", _hash_password(password, salt), salt.hex(), "admin", 1, 1, _now_iso()),
             )
             row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
             return self._public(row)
@@ -180,7 +200,7 @@ class AuthStore:
             if not hmac.compare_digest(_hash_password(password or "", salt), expected):
                 raise ValueError("用户名或密码错误")
             if not row["active"]:
-                raise ValueError("账号已被禁用，请联系管理员")
+                raise ValueError("账号已注销或停用，请联系管理员")
             return self._public(row)
 
     def update_user(self, user_id: str, display_name: str | None = None, role: str | None = None, active: bool | None = None, password: str | None = None) -> dict:
@@ -192,12 +212,15 @@ class AuthStore:
             new_active = bool(row["active"]) if active is None else bool(active)
             if new_role not in ("admin", "user"):
                 raise ValueError("角色无效")
-            if row["role"] == "admin" and (new_role != "admin" or not new_active):
-                other_admins = conn.execute(
-                    "SELECT COUNT(*) FROM users WHERE role='admin' AND active=1 AND id<>?", (user_id,)
-                ).fetchone()[0]
-                if other_admins == 0:
-                    raise ValueError("系统至少需要保留一个启用的管理员账号")
+            if row["is_super_admin"]:
+                if new_role != "admin":
+                    raise ValueError("初始超级管理员不可转为普通用户")
+                if not new_active:
+                    raise ValueError("初始超级管理员不可注销或停用")
+            elif row["role"] == "admin" and new_role != "admin":
+                raise ValueError("管理员账号不可转为普通用户；请使用注销功能或由超级管理员删除账号")
+            elif row["role"] == "admin" and not new_active:
+                raise ValueError("管理员账号不可停用；请使用注销账号功能，或由超级管理员删除账号")
             updates = ["display_name=?", "role=?", "active=?"]
             params: list = [
                 (display_name.strip()[:30] or row["display_name"] or row["username"]) if display_name is not None else (row["display_name"] or row["username"]),
@@ -221,13 +244,27 @@ class AuthStore:
             row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
             if not row:
                 raise KeyError("用户不存在")
-            if row["role"] == "admin":
-                other_admins = conn.execute("SELECT COUNT(*) FROM users WHERE role='admin' AND id<>? AND active=1", (user_id,)).fetchone()[0]
-                if other_admins == 0:
-                    raise ValueError("系统至少需要保留一个启用的管理员账号")
+            if row["is_super_admin"]:
+                raise ValueError("初始超级管理员不可删除（系统唯一超级管理员）")
             conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
             conn.execute("DELETE FROM users WHERE id=?", (user_id,))
             return self._public(row)
+
+    def cancel_account(self, user_id: str, password: str) -> dict:
+        """账号自行注销：校验密码后将账号停用并删除其全部登录会话（超级管理员不可注销）。"""
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+            if not row:
+                raise KeyError("用户不存在")
+            if row["is_super_admin"]:
+                raise ValueError("初始超级管理员不可注销（系统唯一超级管理员）")
+            salt = bytes.fromhex(row["password_salt"])
+            if not hmac.compare_digest(_hash_password(password or "", salt), row["password_hash"]):
+                raise ValueError("密码不正确，无法注销账号")
+            conn.execute("UPDATE users SET active=0 WHERE id=?", (user_id,))
+            conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+            updated = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+            return self._public(updated)
 
     def change_password(self, user_id: str, old_password: str, new_password: str) -> None:
         new_password = self._validate_password(new_password)

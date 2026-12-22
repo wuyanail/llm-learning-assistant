@@ -47,19 +47,23 @@ try:
     r = c.post("/api/graph/directories", json={"name": "未登录目录"})
     assert r.status_code == 401
 
-    # 2) 默认管理员登录 + Cookie 会话；普通用户不能登录管理员接口
+    # 2) 初始管理员自动成为唯一超级管理员；普通用户不能访问管理员接口
     admin_token, admin = login("admin", "admin123456")
     assert admin["role"] == "admin" and admin["username"] == "admin"
+    assert admin["is_super_admin"] is True and admin["role_label"] == "超级管理员"
     print("admin bootstrapped:", admin["id"], admin["display_name"])
     # TestClient 自动保存登录 Cookie，无 Bearer 也能读取受保护接口
     assert c.get("/api/auth/me").json()["authenticated"] is True
     assert c.get("/api/graph").status_code == 200
     r = c.get("/api/auth/users", headers=H(admin_token))
-    assert r.status_code == 200 and any(u["username"] == "admin" for u in r.json()["users"])
+    assert r.status_code == 200
+    initial_users = r.json()["users"]
+    assert any(u["username"] == "admin" for u in initial_users)
+    assert sum(1 for u in initial_users if u["is_super_admin"]) == 1
     # 错误密码
     assert c.post("/api/auth/login", json={"username": "admin", "password": "wrong"}).status_code == 401
 
-    # 3) 公开注册已关闭：账号统一由管理员创建；初始管理员可创建新的管理员账号
+    # 3) 公开注册已关闭：账号统一由管理员创建；仅超级管理员可创建新的管理员账号
     r = c.post("/api/auth/register", json={"username": "publicuser", "password": "public123", "display_name": "公开注册"})
     assert r.status_code == 403 and "管理员" in r.json()["detail"]
     r = c.post("/api/auth/users", headers=H(admin_token), json={"username": "alice", "password": "alice123", "display_name": "Alice", "role": "user"})
@@ -75,14 +79,63 @@ try:
     r = c.post("/api/auth/users", headers=H(admin_token), json={"username": "manager", "password": "manager123", "display_name": "新管理员", "role": "admin"})
     assert r.status_code == 200, r.text
     manager = r.json()["user"]
-    assert manager["role"] == "admin"
+    assert manager["role"] == "admin" and manager["is_super_admin"] is False and manager["role_label"] == "管理员"
     manager_token, manager_login = login("manager", "manager123")
     assert manager_login["role"] == "admin" and c.get("/api/auth/users", headers=H(manager_token)).status_code == 200
+    # 只有一个超级管理员，普通管理员不能创建新的管理员
+    r = c.post("/api/auth/users", headers=H(manager_token), json={"username": "manager_blocked", "password": "manager123", "role": "admin"})
+    assert r.status_code == 403 and "超级管理员" in r.json()["detail"]
+    # 超级管理员创建第二个普通管理员，用于验证删除保护
+    r = c.post("/api/auth/users", headers=H(admin_token), json={"username": "manager2", "password": "manager123", "display_name": "第二管理员", "role": "admin"})
+    assert r.status_code == 200, r.text
+    manager2 = r.json()["user"]
+    assert manager2["is_super_admin"] is False
     # 普通用户不可访问管理员接口
     assert c.get("/api/auth/users", headers=H(alice_token)).status_code == 403
     assert c.post("/api/auth/users", headers=H(alice_token), json={"username": "hacker", "password": "123456"}).status_code == 403
 
-    # 4) 管理员用户管理：新建用户/禁用/启用/重置密码/角色保护
+    # 4) 管理员不可转为普通用户/不可停用：自身、其他管理员、超级管理员均不可
+    for target in (admin, manager, manager2):
+        r = c.patch(f"/api/auth/users/{target['id']}", headers=H(admin_token), json={"role": "user"})
+        assert r.status_code == 400 and "不可转为普通用户" in r.json()["detail"]
+    r = c.patch(f"/api/auth/users/{manager['id']}", headers=H(manager_token), json={"role": "user"})
+    assert r.status_code == 400 and "不可转为普通用户" in r.json()["detail"]
+    r = c.patch(f"/api/auth/users/{manager['id']}", headers=H(manager_token), json={"active": False})
+    assert r.status_code == 400 and "不可停用" in r.json()["detail"]
+    r = c.patch(f"/api/auth/users/{manager2['id']}", headers=H(manager_token), json={"active": False})
+    assert r.status_code == 403
+    r = c.patch(f"/api/auth/users/{manager2['id']}", headers=H(manager_token), json={"password": "hacked123"})
+    assert r.status_code == 403
+    r = c.patch(f"/api/auth/users/{admin['id']}", headers=H(manager_token), json={"active": False})
+    assert r.status_code == 400 and "超级管理员" in r.json()["detail"]
+    # 超级管理员本人不可降级/停用/注销/删除
+    r = c.patch(f"/api/auth/users/{admin['id']}", headers=H(admin_token), json={"role": "user"})
+    assert r.status_code == 400
+    r = c.patch(f"/api/auth/users/{admin['id']}", headers=H(admin_token), json={"active": False})
+    assert r.status_code == 400
+    r = c.delete(f"/api/auth/users/{admin['id']}", headers=H(admin_token))
+    assert r.status_code == 400
+    r = c.post("/api/auth/cancel-account", headers=H(admin_token), json={"password": "admin123456"})
+    assert r.status_code == 400 and "不可注销" in r.json()["detail"]
+    # 普通管理员不能删除其他管理员；超级管理员可以删除管理员
+    r = c.delete(f"/api/auth/users/{manager2['id']}", headers=H(manager_token))
+    assert r.status_code == 403 and "超级管理员" in r.json()["detail"]
+    r = c.delete(f"/api/auth/users/{manager2['id']}", headers=H(admin_token))
+    assert r.status_code == 200 and r.json()["user"]["username"] == "manager2"
+    assert sum(1 for u in r.json()["users"] if u["is_super_admin"]) == 1
+    # 普通管理员可自行注销：密码错误失败，密码正确后账号停用、会话失效且不能再次登录
+    assert c.post("/api/auth/cancel-account", headers=H(manager_token), json={"password": "wrong-pass"}).status_code == 400
+    r = c.post("/api/auth/cancel-account", headers=H(manager_token), json={"password": "manager123"})
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert c.get("/api/auth/users", headers=H(manager_token)).status_code == 401
+    assert c.post("/api/auth/login", json={"username": "manager", "password": "manager123"}).status_code == 401
+    # 被注销的普通管理员可由超级管理员删除
+    r = c.delete(f"/api/auth/users/{manager['id']}", headers=H(admin_token))
+    assert r.status_code == 200 and r.json()["user"]["username"] == "manager"
+    r = c.get("/api/auth/users", headers=H(admin_token))
+    assert sum(1 for u in r.json()["users"] if u["is_super_admin"]) == 1
+
+    # 4.1) 普通用户管理：新建用户/禁用/启用/重置密码；管理员账号本身不再允许降级
     r = c.post("/api/auth/users", headers=H(admin_token), json={"username": "charlie", "password": "charlie123", "display_name": "Charlie"})
     assert r.status_code == 200, r.text
     charlie = r.json()["user"]
@@ -93,16 +146,6 @@ try:
     r = c.patch(f"/api/auth/users/{charlie['id']}", headers=H(admin_token), json={"active": True, "password": "newcharlie123", "display_name": "Charlie2"})
     assert r.status_code == 200
     assert login("charlie", "newcharlie123")[1]["display_name"] == "Charlie2"
-    # 有两个管理员时可以把原管理员降为普通用户；此时 manager 成为唯一管理员，不能再禁用/降级自己
-    r = c.patch(f"/api/auth/users/{admin['id']}", headers=H(manager_token), json={"role": "user"})
-    assert r.status_code == 200 and r.json()["user"]["role"] == "user"
-    r = c.patch(f"/api/auth/users/{manager['id']}", headers=H(manager_token), json={"active": False})
-    assert r.status_code == 400
-    r = c.patch(f"/api/auth/users/{manager['id']}", headers=H(manager_token), json={"role": "user"})
-    assert r.status_code == 400
-    # 恢复原管理员角色
-    r = c.patch(f"/api/auth/users/{admin['id']}", headers=H(manager_token), json={"role": "admin"})
-    assert r.status_code == 200 and r.json()["user"]["role"] == "admin"
     # 修改自己的密码
     assert c.post("/api/auth/change-password", headers=H(bob_token), json={"old_password": "bob12345", "new_password": "bobnew123"}).status_code == 200
     assert c.post("/api/auth/change-password", headers=H(bob_token), json={"old_password": "bad", "new_password": "whatever"}).status_code == 400

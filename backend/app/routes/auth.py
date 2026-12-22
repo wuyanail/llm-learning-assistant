@@ -28,6 +28,10 @@ class ChangePasswordRequest(BaseModel):
     new_password: str
 
 
+class CancelAccountRequest(BaseModel):
+    password: str
+
+
 class UserCreateRequest(BaseModel):
     username: str
     password: str
@@ -122,6 +126,21 @@ def auth_change_password(req: ChangePasswordRequest, request: Request) -> dict:
     return {"ok": True, "message": "密码已修改"}
 
 
+@router.post("/auth/cancel-account")
+def auth_cancel_account(req: CancelAccountRequest, request: Request, response: Response) -> dict:
+    """管理员/普通用户自行注销账号：校验密码后停用账号并退出全部登录会话；超级管理员不可注销。"""
+    user = current_user(request)
+    store = get_auth_store()
+    try:
+        store.cancel_account(user["id"], req.password)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return {"ok": True, "message": "账号已注销"}
+
+
 # ------------------------------------------------------------------ 管理员：用户管理
 @router.get("/auth/users")
 def admin_list_users(request: Request) -> dict:
@@ -131,7 +150,9 @@ def admin_list_users(request: Request) -> dict:
 
 @router.post("/auth/users")
 def admin_create_user(req: UserCreateRequest, request: Request) -> dict:
-    require_admin(request)
+    admin = require_admin(request)
+    if req.role == "admin" and not admin.get("is_super_admin"):
+        raise HTTPException(status_code=403, detail="只有超级管理员（初始管理员）可以创建新的管理员账号")
     store = get_auth_store()
     try:
         user = store.create_user(req.username, req.password, req.display_name, req.role)
@@ -145,11 +166,18 @@ def admin_delete_user(user_id: str, request: Request) -> dict:
     admin = require_admin(request)
     if user_id == admin.get("id"):
         raise HTTPException(status_code=400, detail="不能删除当前登录账号")
+    store = get_auth_store()
+    target = store.get_user(user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if target.get("is_super_admin"):
+        raise HTTPException(status_code=400, detail="初始超级管理员不可删除（系统唯一超级管理员）")
+    if target.get("role") == "admin" and not admin.get("is_super_admin"):
+        raise HTTPException(status_code=403, detail="只有超级管理员（初始管理员）可以删除管理员账号")
     from app.graph_store import get_graph_store
     owned = [d for d in get_graph_store().list_directories() if d.get("owner_id") == user_id]
     if owned:
         raise HTTPException(status_code=400, detail=f"该用户仍拥有 {len(owned)} 个图谱目录（私有/共享），请先让用户删除或转移这些图谱")
-    store = get_auth_store()
     try:
         user = store.delete_user(user_id)
     except KeyError as e:
@@ -165,8 +193,20 @@ def admin_delete_user(user_id: str, request: Request) -> dict:
 
 @router.patch("/auth/users/{user_id}")
 def admin_update_user(user_id: str, req: UserUpdateRequest, request: Request) -> dict:
-    require_admin(request)
+    admin = require_admin(request)
     store = get_auth_store()
+    target = store.get_user(user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if req.role is not None:
+        if target.get("role") == "admin" and req.role != "admin":
+            raise HTTPException(status_code=400, detail="管理员账号不可转为普通用户；请使用注销功能或由超级管理员删除账号")
+        if target.get("role") == "user" and req.role == "admin" and not admin.get("is_super_admin"):
+            raise HTTPException(status_code=403, detail="只有超级管理员（初始管理员）可以将用户设为管理员")
+    if target.get("is_super_admin") and (req.active is False or (req.role is not None and req.role != "admin")):
+        raise HTTPException(status_code=400, detail="初始超级管理员不可注销、停用或降级")
+    if target.get("role") == "admin" and not admin.get("is_super_admin") and target.get("id") != admin.get("id"):
+        raise HTTPException(status_code=403, detail="只有超级管理员（初始管理员）可以管理其他管理员账号")
     try:
         user = store.update_user(
             user_id,

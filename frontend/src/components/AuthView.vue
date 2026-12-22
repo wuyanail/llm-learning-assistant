@@ -105,7 +105,8 @@ onMounted(() => nextTick(() => usernameEl.value?.focus()))
 
         <div class="auth-tip">
           <div class="tip-head"><span class="tip-dot"></span>账号说明</div>
-          <p>账号由管理员统一创建。初始管理员登录后，可在「管理 → 用户管理」中创建新的管理员账号或普通用户账号。</p>
+          <p>账号由管理员统一创建。初始管理员是唯一的超级管理员，可在「管理 → 用户管理」中创建新的管理员账号或普通用户账号。</p>
+          <p>管理员账号不可转为普通用户；普通管理员可自行注销账号，或由超级管理员删除。</p>
           <p class="tip-admin">首次启动默认管理员：<b>admin</b> / <b>admin123456</b>，登录后请及时修改密码。</p>
         </div>
       </section>
