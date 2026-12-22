@@ -208,6 +208,35 @@ class ExamStore:
             )
         return self.get_exam(exam_id)
 
+    def submitted_practice(self, user_id: str, include_legacy: bool = False) -> list[dict]:
+        """已提交模拟考试的刷题记录：日期、实际作答题数（未作答不计入刷题量，提交日期计为打卡）。"""
+        with self._lock, self._conn() as conn:
+            if include_legacy:
+                rows = conn.execute(
+                    "SELECT submitted_at, answers_json FROM exams "
+                    "WHERE status = 'submitted' AND (user_id = ? OR user_id = '')",
+                    (user_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT submitted_at, answers_json FROM exams WHERE status = 'submitted' AND user_id = ?",
+                    (user_id,),
+                ).fetchall()
+        records = []
+        for row in rows:
+            date_str = (row["submitted_at"] or "")[:10]
+            if len(date_str) != 10:
+                continue
+            try:
+                answers = json.loads(row["answers_json"] or "{}")
+            except json.JSONDecodeError:
+                answers = {}
+            answered = 0
+            if isinstance(answers, dict):
+                answered = sum(1 for v in answers.values() if str(v).strip())
+            records.append({"date": date_str, "answered": answered})
+        return records
+
     def delete_exam(self, exam_id: str) -> bool:
         with self._lock, self._conn() as conn:
             cur = conn.execute("DELETE FROM exams WHERE id = ?", (exam_id,))

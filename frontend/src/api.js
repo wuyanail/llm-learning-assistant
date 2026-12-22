@@ -33,6 +33,7 @@ export const registerAccount = (payload) => http.post('/api/auth/register', payl
 export const logoutAccount = () => http.post('/api/auth/logout')
 export const changeOwnPassword = (old_password, new_password) => http.post('/api/auth/change-password', { old_password, new_password })
 export const cancelOwnAccount = (password) => http.post('/api/auth/cancel-account', { password })
+export const getProfileActivity = () => http.get('/api/profile/activity')
 export const listAuthUsers = () => http.get('/api/auth/users')
 export const createAuthUser = (payload) => http.post('/api/auth/users', payload)
 export const updateAuthUser = (id, payload) => http.patch(`/api/auth/users/${id}`, payload)
