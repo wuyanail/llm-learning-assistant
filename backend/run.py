@@ -19,6 +19,14 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
+
+# 无论从哪个工作目录/快捷方式启动，都定位到本文件所在的 backend 目录，
+# 使项目整体复制到任意路径或主机后仍可正常导入 app、读取 backend/.env。
+_BACKEND_DIR = Path(__file__).resolve().parent
+os.chdir(_BACKEND_DIR)
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
 
 import uvicorn
 

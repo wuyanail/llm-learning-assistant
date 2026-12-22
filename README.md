@@ -77,50 +77,49 @@ llm-learning-assistant/
 ├── docs/
 │   ├── ai-explainer-skill.md # AI 知识讲解图文生成规范（简约版模型技能要求）
 │   └── question-bank-import.md # 题库 PDF 识别与省 AI 策略说明
-├── 启动后端.cmd / 重启后端.cmd / 启动前端.cmd  # 一键启动/重启脚本
+├── 启动后端.cmd / 重启后端.cmd / 启动前端.cmd / bootstrap_backend.cmd  # Windows 可移植启动脚本（首次运行自动装依赖）
+├── start-backend.sh / start-frontend.sh  # Linux / macOS 可移植启动脚本
 ```
 
 ## 环境要求
 
-- Python 3.12（已通过 DSH 自带 Python 创建项目虚拟环境 `.venv`）
-- Node.js 22（含 npm）
-- Git
+- Python 3.10+（推荐 3.12；仅首次准备环境时需要联网安装依赖）
+- Node.js 20+（含 npm；已验证 Node 22）
+- Git（仅拉取/更新仓库时需要）
 
 ## 首次搭建
 
-> 本项目环境已就绪（`.venv` 与 `node_modules` 均已安装），以下仅供重新搭建或换机器时参考。
+**无需手动搭建**：项目下载/复制到任意目录或主机后，直接运行启动脚本即可，脚本会按脚本自身所在目录（`%~dp0` / `dirname $0`）定位项目，不依赖固定盘符、用户名或当前终端目录。
 
-```powershell
-cd D:\APP\Code\Claude\llm-learning-assistant
-
-# 1) 创建虚拟环境并安装后端依赖（本机无系统 python，用 DSH 自带 python 作底座）
-& 'C:\Users\wuyan\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe' -m venv .venv
-.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
-
-# 2) 安装前端依赖（PowerShell 里用 npm.cmd，规避执行策略）
-cd frontend
-npm.cmd install
-cd ..
-```
+- 首次运行 `启动后端.cmd`（Windows）或 `bash start-backend.sh`（Linux/macOS 需 `bash start-backend.sh`）：
+  1. 若项目内没有 `.venv`，自动用 `py -3` / `python3` / `python` 创建项目内虚拟环境；
+  2. 若缺少依赖，自动执行 `.venv\...\python -m pip install -r backend\requirements.txt`；
+  3. 若没有 `backend/.env`，自动从 `backend/.env.example` 复制一份（默认模拟模式；要真实 AI 再填写 `LLM_API_KEY` 并设置 `LLM_MOCK=false`）。
+- 首次运行 `启动前端.cmd` / `bash start-frontend.sh`：若 `frontend/node_modules` 不存在，自动执行 `npm ci`（没有 lock 文件则 `npm install`）安装依赖；需要 Node.js/npm 在 PATH 中。
+- 首次安装依赖需要联网（pip/npm）。之后运行不再重复安装；所有环境（`.venv`、`node_modules`、`backend/.env`、`backend/data`）都保存在项目自己的目录内，整个项目文件夹可直接拷贝到另一台机器使用。
+- 如果机器没有安装 Python 或 Node.js，脚本会给出明确错误提示而不是莫名其妙的路径报错；请先安装对应运行时后重新双击/运行脚本。
+- 如果 Python 已安装但不在 PATH 中（例如绿色版/自带的 `python.exe`），可先设置环境变量 `PYTHON` 指向解释器完整路径再运行脚本：Windows `set PYTHON=C:\path\to\python.exe`，Linux/macOS `PYTHON=/path/to/python3 bash start-backend.sh`。脚本也会自动尝试 `py -3`、`python`、`%LOCALAPPDATA%\Programs\Python\Python3*` 及本机 DSH 自带 Python 运行时。
 
 ## 运行（推荐：双击启动脚本）
 
-项目根目录已提供三个启动脚本，**双击即可**（自动使用正确的 python / npm 命令，规避 PowerShell 执行策略与无系统 Python 的问题）：
+项目根目录提供可移植的启动脚本，**双击 / 在项目根目录执行即可**：
 
 - `启动后端.cmd` → 启动后端（端口 8000）；若 8000 上是本项目旧后端，会自动结束旧实例并启动新实例
 - `重启后端.cmd` → 重启后端（加载最新代码，等价于 `run.py --restart`）
 - `启动前端.cmd` → 启动前端（固定绑定 `127.0.0.1:5173`，已代理 `/api`、`/health` 到后端）
+- Linux / macOS：`bash start-backend.sh`、`bash start-frontend.sh`（在任意目录用脚本路径调用均可，如 `bash /path/to/项目/start-backend.sh`）
 
-> 以上 `.cmd` 启动脚本统一使用 Windows 标准 CRLF 换行与绝对路径调用，避免 `cmd.exe` 报「系统找不到指定的路径」。
+> 以上脚本均以**脚本所在目录**为项目根目录，不使用本机绝对路径；项目文件夹可放在含空格/中文的任意路径，或整体下载到另一台 Windows/Linux/macOS 主机后通过脚本启动。
 
-先双击「启动后端」，再双击「启动前端」，然后浏览器打开 http://localhost:5173 ，即可上传课程资料并提问。
+先启动「启动后端」，再启动「启动前端」，然后浏览器打开 http://localhost:5173 ，即可登录使用（初始超级管理员 `admin / admin123456`，请登录后修改密码）。首次启动会自动准备环境与依赖，需要联网等待安装完成。
 
 ### 或手动在终端运行
 
 **启动后端**（端口 8000）：
 
 ```powershell
-cd D:\APP\Code\Claude\llm-learning-assistant\backend
+# 在项目根目录（Windows）
+cd backend
 ..\.venv\Scripts\python.exe run.py
 # 若已有本项目旧后端占用 8000，想自动替换重启：
 ..\.venv\Scripts\python.exe run.py --restart
@@ -129,13 +128,16 @@ cd D:\APP\Code\Claude\llm-learning-assistant\backend
 **启动前端**（端口 5173）：
 
 ```powershell
-cd D:\APP\Code\Claude\llm-learning-assistant\frontend
+# 在项目根目录（Windows）
+cd frontend
 npm.cmd run dev
 ```
 
+> `backend/run.py` 会自动定位并切换到自身的 `backend` 目录，因此也可以从任意工作目录运行（例如 `python backend/run.py --port 8001`）。
+
 > 注意：
-> - 本机**没有系统级 `python`**，务必使用项目内的 `.venv\Scripts\python.exe`。
-> - 在 PowerShell 里 `npm` 会被解析为 `npm.ps1` 并因「禁止运行脚本」报错，请改用 `npm.cmd`（或直接用上面的 .cmd 启动脚本 / 换成 cmd.exe 终端）。
+> - 推荐直接使用上面的启动脚本，它会自动使用项目内的 `.venv` 并避免系统 Python 环境差异；若手动执行，Windows 使用 `.venv\Scripts\python.exe`，Linux/macOS 使用 `.venv/bin/python`。
+> - 在 Windows PowerShell 里若 `npm` 被解析为 `npm.ps1` 并因「禁止运行脚本」报错，请改用 `npm.cmd`，或直接用 `.cmd` 启动脚本 / cmd.exe 终端。
 
 ### 8000 端口占用处理（已内置）
 
