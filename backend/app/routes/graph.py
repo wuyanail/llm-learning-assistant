@@ -1,13 +1,20 @@
 """知识图谱接口：分类目录管理、知识点/关系人工增删改查、资料抽取、关键词搜索。"""
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Query
+import uuid
+from pathlib import Path
+
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 
+from app.chunker import chunk_text
 from app.config import get_settings
+from app.embedding import get_embedder
 from app.explain_store import get_explain_store
 from app.graph_extract import extract_graph
+from app.graph_merge import merge_extracted_graph
 from app.graph_store import get_graph_store
+from app.loader import LEGACY_EXTS, SUPPORTED_EXTS, extract_text
 from app.store import get_store
 
 router = APIRouter()
@@ -187,46 +194,109 @@ def graph_extract(req: ExtractRequest | None = None) -> dict:
         raise HTTPException(status_code=400, detail=detail)
 
     text = "\n".join(c["document"] for c in chunks)
-    result = extract_graph(text, get_settings())
-    if not result["nodes"]:
+    existing_names = [n["name"] for n in gs.snapshot(dir_id)["nodes"]]
+    result = extract_graph(text, get_settings(), existing_names=existing_names)
+    if not result["nodes"] and not result["edges"]:
         raise HTTPException(status_code=422, detail="未能从资料中抽取到知识点，请尝试上传更规范的课程资料或手动添加")
 
     source_label = body.source or "课程资料"
-
-    # 名称映射仅限当前目录：不同目录相互独立，可在各自目录中出现同名知识点
-    name_to_id: dict[str, str] = {}
-    for n in gs.snapshot(dir_id)["nodes"]:
-        name_to_id[n["name"].strip().casefold()] = n["id"]
-
-    created_nodes = 0
-    for n in result["nodes"]:
-        node, created = gs.ensure_node(
-            n["name"],
-            n.get("description", ""),
-            n.get("category", "概念"),
-            source_label,
-            directory_id=dir_id,
-        )
-        name_to_id[node["name"].strip().casefold()] = node["id"]
-        if created:
-            created_nodes += 1
-
-    created_edges = 0
-    for e in result["edges"]:
-        a = name_to_id.get((e["source"] or "").strip().casefold())
-        b = name_to_id.get((e["target"] or "").strip().casefold())
-        if not a or not b or a == b:
-            continue
-        _, created = gs.ensure_edge(a, b, e["relation"])
-        if created:
-            created_edges += 1
+    # 在当前目录内稳健去重（同名/标点、全半角差异/括号别名），并合并关系
+    merge_stats = merge_extracted_graph(gs, dir_id, result, source_label)
 
     payload = _graph_payload(dir_id)
+    payload.update(merge_stats)
+    payload["mode"] = result.get("mode", "rule")
+    return payload
+
+
+@router.post("/graph/upload")
+async def graph_upload(
+    file: UploadFile = File(...),
+    directory_id: str | None = Form(None),
+    use_ai: bool = Form(True),
+    add_to_kb: bool = Form(True),
+) -> dict:
+    """直接上传 PDF / DOCX / PPTX / TXT / MD：
+    抽取文本 → 可选写入资料知识库 → AI（或规则）识别主要知识点 → 在当前目录去重合并。
+    """
+    gs = get_graph_store()
+    if directory_id is not None:
+        _find_directory(directory_id)
+        dir_id = directory_id
+    else:
+        dir_id = _primary_directory_id()
+
+    filename = Path(file.filename or "上传资料").name
+    ext = Path(filename).suffix.lower()
+    if ext in LEGACY_EXTS:
+        tip = ".docx" if ext == ".doc" else ".pptx"
+        raise HTTPException(status_code=400, detail=f"暂不支持旧版 {ext} 二进制格式，请先在 Office / WPS 中另存为 {tip} 后再上传")
+    if ext not in SUPPORTED_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的文件类型 {ext or '（无扩展名）'}；支持 PDF、Word(.docx)、PPT(.pptx)、TXT、Markdown(.md)",
+        )
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="上传的文件内容为空")
+    if len(content) > 60 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="文件超过 60MB 限制")
+
+    s = get_settings()
+    raw_dir = s.ensure_dirs() / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    fpath = raw_dir / f"{uuid.uuid4().hex}{ext}"
+    fpath.write_bytes(content)
+
+    try:
+        text = extract_text(fpath)
+    except ValueError as e:
+        fpath.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        fpath.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"文件解析失败：{e}") from e
+    if not text.strip():
+        fpath.unlink(missing_ok=True)
+        raise HTTPException(status_code=422, detail="未能从文件中抽取到文本，请确认文件不是纯图片扫描件且内容不为空")
+
+    # 同步写入课程资料知识库，供问答与「从资料抽取」使用；失败不影响本次图谱抽取
+    chunks_count = 0
+    kb_error: str | None = None
+    if add_to_kb:
+        try:
+            chunks = chunk_text(text, s.chunk_size, s.chunk_overlap)
+            if chunks:
+                embeddings = get_embedder().embed(chunks)
+                ids = [f"{fpath.stem}-{i}" for i in range(len(chunks))]
+                metadatas = [{"source": filename, "chunk": i, "path": str(fpath)} for i in range(len(chunks))]
+                get_store().add(ids, embeddings, chunks, metadatas)
+                chunks_count = len(chunks)
+        except Exception as e:
+            kb_error = f"资料已解析，但写入课程资料知识库失败：{e}"
+
+    existing_names = [n["name"] for n in gs.snapshot(dir_id)["nodes"]]
+    result = extract_graph(text, s, existing_names=existing_names, use_ai=use_ai)
+    if not result["nodes"] and not result["edges"]:
+        raise HTTPException(status_code=422, detail="未能从文件中提取到主要知识点，请尝试内容更丰富的资料或手动添加知识点")
+
+    source_label = filename
+    merge_stats = merge_extracted_graph(gs, dir_id, result, source_label)
+
+    payload = _graph_payload(dir_id)
+    payload.update(merge_stats)
     payload.update(
         {
-            "created_nodes": created_nodes,
-            "created_edges": created_edges,
             "mode": result.get("mode", "rule"),
+            "uploaded": {
+                "filename": filename,
+                "ext": ext,
+                "characters": len(text),
+                "chunks": chunks_count,
+                "kb_stored": chunks_count > 0,
+                "kb_error": kb_error,
+            },
         }
     )
     return payload

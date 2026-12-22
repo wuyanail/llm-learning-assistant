@@ -23,16 +23,17 @@ MAX_EDGES = 200
 # ---------------------------------------------------------------- 大模型抽取
 
 _GRAPH_SYSTEM = (
-    "你是课程知识图谱抽取助手。请阅读用户提供的课程资料，抽取其中的知识点（核心概念、术语、方法、技术、工具等）"
+    "你是课程知识图谱抽取助手。请阅读用户提供的课程/课件资料，提炼其中的主要知识点（核心概念、重要术语、关键方法、技术、工具及其重要组成部分）"
     "以及知识点之间有向的关系。\n"
     "只输出一个 JSON 对象，不要输出解释、注释或 markdown 代码块。格式如下：\n"
     '{"nodes":[{"name":"知识点名称","description":"一句话解释","category":"概念|方法|技术|工具|其他"}],'
     '"edges":[{"source":"知识点A","target":"知识点B","relation":"包含|属于|基于|依赖|使用|组成|相关"}]}\n'
     "要求：\n"
-    "1. 知识点名称简短（2~20 字），不要重复，不要包含整个句子；\n"
-    "2. 关系必须有方向：source 是主体，target 是客体，例如 A 包含 B 记为 source=A, target=B, relation=包含；\n"
-    "3. edges 中的 source / target 必须与 nodes 中的 name 完全一致；\n"
-    "4. 尽量覆盖资料中的主要知识点，但不要臆造资料中没有的内容。"
+    "1. 聚焦主要知识点，宁缺毋滥：优先提炼章节/标题级概念、核心定义、关键方法/技术/工具及其重要组成；不要抽取普通修饰词、泛化动词或句子片段；\n"
+    "2. 知识点名称简短（2~20 字），不要带序号/项目符号/引号，不要包含整句；同一概念只输出一次，不要同时输出全称、简称或同义词；\n"
+    "3. 关系必须有方向：source 是主体，target 是客体，例如 A 包含 B 记为 source=A, target=B, relation=包含；\n"
+    "4. 原则上 edges 的 source / target 应与 nodes 中的 name 一致；若用户消息给出了当前目录已有知识点，可在 edges 中引用它们的名称，但不要在 nodes 中重复输出已有知识点；\n"
+    "5. 不要臆造资料中没有的内容；资料信息不足时宁可少提取。"
 )
 
 
@@ -75,16 +76,25 @@ def _split_for_llm(text: str, size: int = 3500, max_chunks: int = 4) -> list[str
     return chunks
 
 
-def _extract_llm(text: str, s: Settings) -> dict:
+def _extract_llm(text: str, s: Settings, existing_names: list[str] | None = None) -> dict:
     nodes: OrderedDict[str, dict] = OrderedDict()
     edges: list[dict] = []
     edge_keys: set[tuple[str, str, str]] = set()
+    known_list = [str(n).strip() for n in (existing_names or []) if str(n).strip()]
+    known_names: dict[str, str] = {_norm(n): n for n in known_list}
+    existing_hint = ""
+    if known_list:
+        existing_hint = (
+            "当前目录已有知识点（请勿在 nodes 中重复输出同名或同义概念；可在 edges 中直接引用这些名称）：\n"
+            + "、".join(known_list[:80])
+            + "\n\n"
+        )
 
     for chunk in _split_for_llm(text):
         raw = chat_complete(
             [
                 {"role": "system", "content": _GRAPH_SYSTEM},
-                {"role": "user", "content": "课程资料如下：\n\n" + chunk},
+                {"role": "user", "content": existing_hint + "课程资料如下：\n\n" + chunk},
             ],
             settings=s,
             temperature=0,
@@ -114,8 +124,8 @@ def _extract_llm(text: str, s: Settings) -> dict:
             src_key = _norm(str(item.get("source") or ""))
             tgt_key = _norm(str(item.get("target") or ""))
             relation = str(item.get("relation") or "").strip()[:20]
-            src_name = local_names.get(src_key)
-            tgt_name = local_names.get(tgt_key)
+            src_name = local_names.get(src_key) or known_names.get(src_key)
+            tgt_name = local_names.get(tgt_key) or known_names.get(tgt_key)
             if not relation or not src_name or not tgt_name or src_key == tgt_key:
                 continue
             ek = (src_key, tgt_key, relation)
@@ -126,10 +136,11 @@ def _extract_llm(text: str, s: Settings) -> dict:
 
     kept = list(nodes.values())[:MAX_NODES]
     kept_keys = {_norm(n["name"]) for n in kept}
+    endpoint_keys = kept_keys | set(known_names.keys())
     edges = [
         e
         for e in edges
-        if _norm(e["source"]) in kept_keys and _norm(e["target"]) in kept_keys
+        if _norm(e["source"]) in endpoint_keys and _norm(e["target"]) in endpoint_keys
     ][:MAX_EDGES]
     return {"nodes": kept, "edges": edges, "mode": "llm"}
 
@@ -511,13 +522,21 @@ def _extract_rules(text: str) -> dict:
 # ---------------------------------------------------------------- 对外入口
 
 
-def extract_graph(text: str, settings: Settings | None = None) -> dict:
-    """从课程资料文本中抽取知识点与关系。LLM 不可用或失败时自动回退到规则抽取。"""
+def extract_graph(
+    text: str,
+    settings: Settings | None = None,
+    existing_names: list[str] | None = None,
+    use_ai: bool = True,
+) -> dict:
+    """从课程资料文本中抽取主要知识点与关系。LLM 不可用/失败或 use_ai=False 时回退规则抽取。
+
+    existing_names：当前目录已有知识点名称，用于提示大模型不要重复输出（最终仍会由合并阶段做目录内去重）。
+    """
     s = settings or get_settings()
-    if llm_enabled(s):
+    if use_ai and llm_enabled(s):
         try:
-            result = _extract_llm(text, s)
-            if result["nodes"]:
+            result = _extract_llm(text, s, existing_names=existing_names)
+            if result["nodes"] or result["edges"]:
                 return result
         except Exception:
             # 大模型接口异常时不影响功能可用性，回退到离线规则抽取

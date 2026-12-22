@@ -1,7 +1,7 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
-  getGraph, extractGraph, clearGraph, searchGraph,
+  getGraph, extractGraph, uploadGraphFile, clearGraph, searchGraph,
   createDirectory, renameDirectory, deleteDirectory,
   createNode, updateNode, deleteNode,
   createEdge, updateEdge, deleteEdge,
@@ -17,6 +17,9 @@ const currentDirectoryId = ref('') // 当前选中的分类目录
 const loading = ref(true)
 const extracting = ref(false)
 const extractSource = ref('')
+const uploading = ref(false)
+const uploadInput = ref(null)
+const uploadStatus = ref('')
 const stageEl = ref(null)
 const selected = ref(null) // { kind: 'node' | 'edge', id }
 const toast = ref({ show: false, text: '', kind: 'ok' })
@@ -582,25 +585,82 @@ function relayout() {
   showToast('已重新布局')
 }
 
-// ------------------------------------------------------------ 抽取 / 清空
+// ------------------------------------------------------------ 抽取 / 上传 / 清空
 async function runExtract() {
-  if (extracting.value) return
+  if (extracting.value || uploading.value) return
   extracting.value = true
   const dirLabel = currentDirName.value || '当前目录'
   try {
     const r = await extractGraph(extractSource.value || null, currentDirectoryId.value || null)
     const d = r.data
     applyGraph(d, false)
-    const modeTxt = d.mode === 'llm' ? '大模型抽取' : '规则抽取'
+    const modeTxt = d.mode === 'llm' ? 'AI 识别' : '规则抽取'
+    const dupTxt = d.duplicate_nodes > 0 ? `，跳过 ${d.duplicate_nodes} 个已有知识点` : ''
     if (d.created_nodes === 0 && d.created_edges === 0) {
-      showToast(`抽取完成（${modeTxt}）：在「${dirLabel}」中没有发现新的知识点或关系`)
+      showToast(`抽取完成（${modeTxt}）：在「${dirLabel}」中没有发现新的知识点或关系${dupTxt}`)
     } else {
-      showToast(`抽取完成（${modeTxt}）：在「${dirLabel}」新增 ${d.created_nodes} 个知识点、${d.created_edges} 条关系`)
+      showToast(`抽取完成（${modeTxt}）：在「${dirLabel}」新增 ${d.created_nodes} 个知识点、${d.created_edges} 条关系${dupTxt}`)
     }
   } catch (e) {
     showToast('抽取失败：' + errMsg(e), 'err')
   } finally {
     extracting.value = false
+  }
+}
+
+function triggerUpload() {
+  if (uploading.value || extracting.value) return
+  uploadInput.value?.click()
+}
+
+// 选择文件后依次上传解析、抽取主要知识点并合并到当前目录
+async function onUploadFilesSelected(event) {
+  const files = [...(event.target.files || [])]
+  event.target.value = ''
+  if (!files.length || uploading.value || extracting.value) return
+  uploading.value = true
+  let okCount = 0
+  let totalCreatedNodes = 0
+  let totalCreatedEdges = 0
+  let totalDuplicates = 0
+  const failed = []
+  const modes = new Set()
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i]
+      uploadStatus.value = files.length > 1
+        ? `正在上传并抽取（${i + 1}/${files.length}）：${file.name}`
+        : `正在上传并抽取：${file.name}`
+      try {
+        const r = await uploadGraphFile(file, currentDirectoryId.value || null, true)
+        const d = r.data
+        okCount += 1
+        totalCreatedNodes += Number(d.created_nodes || 0)
+        totalCreatedEdges += Number(d.created_edges || 0)
+        totalDuplicates += Number(d.duplicate_nodes || 0)
+        if (d.mode) modes.add(d.mode)
+        applyGraph(d, false)
+      } catch (e) {
+        failed.push({ name: file.name, error: errMsg(e) })
+      }
+    }
+  } finally {
+    uploading.value = false
+    uploadStatus.value = ''
+  }
+  const dirLabel = currentDirName.value || '当前目录'
+  if (okCount === 0) {
+    const first = failed[0]
+    showToast(`上传抽取失败：${first ? `${first.name}（${first.error}）` : '请检查文件'}`, 'err')
+    return
+  }
+  const modeTxt = modes.has('llm') ? 'AI 识别' : '规则抽取'
+  const dupTxt = totalDuplicates > 0 ? `，跳过 ${totalDuplicates} 个当前目录已有知识点` : ''
+  const summary = `已上传 ${okCount} 个文件（${modeTxt}）：在「${dirLabel}」新增 ${totalCreatedNodes} 个知识点、${totalCreatedEdges} 条关系${dupTxt}`
+  if (failed.length) {
+    showToast(`${summary}；${failed.length} 个文件失败：${failed[0].name}（${failed[0].error}）`, 'err')
+  } else {
+    showToast(summary)
   }
 }
 
@@ -1140,12 +1200,21 @@ onBeforeUnmount(() => {
         <span class="g-count">{{ graph.nodes.length }} 个知识点 · {{ graph.edges.length }} 条关系</span>
       </div>
       <div class="g-actions">
+        <input
+          ref="uploadInput" class="graph-upload-input" type="file" multiple
+          accept=".pdf,.docx,.pptx,.txt,.md,.markdown" @change="onUploadFilesSelected"
+        />
+        <button
+          class="btn upload-btn" :disabled="uploading || extracting"
+          title="上传 PDF / Word(.docx) / PPT(.pptx) / TXT / MD，AI（离线时规则）识别主要知识点并去重合并到当前目录"
+          @click="triggerUpload"
+        >{{ uploading ? '上传抽取中…' : '↑ 上传资料' }}</button>
         <div class="extract-group">
-          <select v-model="extractSource" :disabled="extracting || !documents.length" title="选择抽取范围">
+          <select v-model="extractSource" :disabled="extracting || uploading || !documents.length" title="选择抽取范围">
             <option value="">全部资料</option>
             <option v-for="d in documents" :key="d.source" :value="d.source">{{ d.source }}（{{ d.chunks }} 段）</option>
           </select>
-          <button class="btn primary" :disabled="extracting || !documents.length" title="抽取并合并到当前目录" @click="runExtract">
+          <button class="btn primary" :disabled="extracting || uploading || !documents.length" title="抽取并合并到当前目录" @click="runExtract">
             {{ extracting ? '抽取中…' : '从资料抽取' }}
           </button>
         </div>
@@ -1157,7 +1226,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-if="!documents.length" class="doc-hint">
-      还没有上传课程资料：请先到「对话」页上传 PDF / DOCX / TXT，再回来抽取知识图谱；也可以先手动添加知识点。
+      还没有课程资料：可直接点击上方「↑ 上传资料」上传 PDF / Word(.docx) / PPT(.pptx) / TXT / MD，系统会提取主要知识点并合并到当前目录；也可以先到「对话」页上传资料后回来抽取，或手动添加知识点。旧版 .doc / .ppt 请先另存为 .docx / .pptx。
     </div>
 
     <div class="g-main">
@@ -1308,16 +1377,16 @@ onBeforeUnmount(() => {
 
       <div v-if="loading" class="overlay-msg">加载图谱中…</div>
 
-      <div v-else-if="!graph.nodes.length && !extracting" class="empty-state">
+      <div v-else-if="!graph.nodes.length && !extracting && !uploading" class="empty-state">
         <div class="empty-icon">◈</div>
         <h3>目录「{{ currentDirName }}」还没有知识点</h3>
-        <p v-if="documents.length">点击上方「从资料抽取」，将知识点与关系抽取到当前目录；也可以点击「＋ 知识点」手动添加。</p>
-        <p v-else>请先到「对话」页上传课程资料后再抽取；也可以点击上方「＋ 知识点」手动添加，或切换左侧其它分类目录查看。</p>
+        <p v-if="documents.length">点击上方「从资料抽取」，将知识点与关系抽取到当前目录；也可以点击「↑ 上传资料」直接上传文件，或点击「＋ 知识点」手动添加。</p>
+        <p v-else>点击上方「↑ 上传资料」上传 PDF / Word / PPT / TXT / MD 并抽取知识点；也可以点击「＋ 知识点」手动添加，或切换左侧其它分类目录查看。</p>
       </div>
 
-      <div v-if="extracting" class="busy">
+      <div v-if="extracting || uploading" class="busy">
         <span class="spinner"></span>
-        <span>正在从资料中抽取知识点与关系…</span>
+        <span>{{ uploading ? (uploadStatus || '正在上传并抽取知识点与关系…') : '正在从资料中抽取知识点与关系…' }}</span>
       </div>
 
       <div v-if="categories.length && graph.nodes.length" class="legend">
@@ -1561,6 +1630,9 @@ onBeforeUnmount(() => {
 .g-head strong { font-size: 15px; }
 .g-count { font-size: 12px; color: #8a93a0; }
 .g-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.graph-upload-input { display: none; }
+.btn.upload-btn { background: linear-gradient(135deg, #14b8a6, #0d9488); border-color: transparent; color: #fff; font-weight: 600; }
+.btn.upload-btn:hover:not(:disabled) { background: linear-gradient(135deg, #0d9488, #0f766e); }
 .extract-group { display: flex; align-items: center; gap: 6px; }
 .extract-group select {
   height: 32px;

@@ -18,6 +18,16 @@ export const getGraph = (directoryId) =>
 export const extractGraph = (source = null, directoryId = null) =>
   http.post('/api/graph/extract', { source, directory_id: directoryId || null })
 
+// 直接上传 PDF / DOCX / PPTX / TXT / MD：解析 → AI/规则抽取主要知识点 → 当前目录去重合并
+export const uploadGraphFile = (file, directoryId = null, useAi = true) => {
+  const fd = new FormData()
+  fd.append('file', file)
+  if (directoryId) fd.append('directory_id', directoryId)
+  fd.append('use_ai', useAi ? 'true' : 'false')
+  fd.append('add_to_kb', 'true')
+  return http.post('/api/graph/upload', fd, { timeout: 600000 })
+}
+
 export const clearGraph = (directoryId) =>
   http.delete('/api/graph', { params: directoryId ? { directory_id: directoryId } : {} })
 

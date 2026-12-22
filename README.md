@@ -1,6 +1,6 @@
 # LLM 学习助手（基于大语言模型的个性化学习规划与知识问答系统）
 
-面向个人学习场景的智能学习辅助系统：将用户上传的课程资料（PDF / DOCX / TXT）经文本抽取、分段、向量化后构建知识库，结合检索增强生成（RAG）提供带来源依据的问答，并从资料中抽取知识点与关系生成可浏览、可编辑、可搜索、按自定义分类目录独立管理的知识图谱；每个知识点卡片附带 AI 生成的简约小窗图文讲解（讲解内容硬上限 1000 字）；「题库」页支持上传「题目册 PDF + 对应解析册 PDF」，自动识别章节与题号并一一配对整理为结构化题库（本地规则优先，AI 仅批量整理异常题并缓存，尽量减少调用）；「考试」页支持按课程知识点与难度生成限时模拟卷（半小时/1小时/2小时/3小时，选择题:主观题 = 6:4），自动判分并给出逐题解析；后续逐步扩展个性化学习计划、学习分析看板。
+面向个人学习场景的智能学习辅助系统：将用户上传的课程资料（PDF / DOCX / PPTX / TXT / Markdown）经文本抽取、分段、向量化后构建知识库，结合检索增强生成（RAG）提供带来源依据的问答，并从资料中抽取知识点与关系生成可浏览、可编辑、可搜索、按自定义分类目录独立管理的知识图谱；每个知识点卡片附带 AI 生成的简约小窗图文讲解（讲解内容硬上限 1000 字）；「题库」页支持上传「题目册 PDF + 对应解析册 PDF」，自动识别章节与题号并一一配对整理为结构化题库（本地规则优先，AI 仅批量整理异常题并缓存，尽量减少调用）；「考试」页支持按课程知识点与难度生成限时模拟卷（半小时/1小时/2小时/3小时，选择题:主观题 = 6:4），自动判分并给出逐题解析；后续逐步扩展个性化学习计划、学习分析看板。
 
 ## 技术栈
 
@@ -26,7 +26,8 @@ llm-learning-assistant/
 │   ├── app/
 │   │   ├── main.py          # 应用入口
 │   │   ├── config.py        # 配置（.env）
-│   │   ├── loader.py        # PDF/DOCX/TXT 文本抽取
+│   │   ├── loader.py        # PDF/DOCX/PPTX/TXT/MD 文本抽取
+│   │   ├── graph_merge.py   # 图谱抽取结果目录内去重合并（别名/标点/全半角归一化）
 │   │   ├── chunker.py       # 文本分段
 │   │   ├── embedding.py     # 向量化（接口 / 模拟）
 │   │   ├── llm.py           # 问答生成（接口 / 模拟）
@@ -46,6 +47,7 @@ llm-learning-assistant/
 │   ├── requirements.txt
 │   ├── .env.example
 │   ├── graph_smoke_test.py  # 图谱/目录/搜索后端测试
+│   ├── graph_upload_smoke_test.py # 图谱文件上传（PDF/DOCX/PPTX/TXT/MD）、AI识别、当前目录去重测试
 │   ├── explain_smoke_test.py# AI 图文讲解后端测试
 │   ├── exam_smoke_test.py   # 模拟考试后端测试（组卷规则/判分/限时）
 │   ├── question_bank_smoke_test.py # 题库后端测试（规则解析/上传/缓存/去重/检索）
@@ -158,9 +160,13 @@ EMBEDDING_MOCK=false
 
 在页面顶部切换到「知识图谱」标签即可使用：
 
-- **自动抽取**：上传课程资料后，点击「从资料抽取」可选择「全部资料」或某一份资料。系统抽取知识点（名称、类型、描述）及有向关系（包含、属于、组成、基于、依赖、使用、相关等），并合并进**当前选中的分类目录**（重复执行不会产生重复节点/关系）。
-  - 配置了真实大模型（`LLM_MOCK=false` 且填写 `LLM_API_KEY`）时：由大模型阅读资料并按 JSON 结构抽取，关系更丰富、更准确；
-  - 未配置或接口异常时：自动回退到**离线规则抽取**（识别标题层级、定义句「X 是/指/称为…」、「包含/由…组成」列举项、常见关系动词等），无需任何外部服务即可演示。
+- **直接上传文件抽取（知识图谱页内完成）**：点击工具栏「**↑ 上传资料**」可一次选择多个文件，支持 **PDF、Word（.docx）、PPT（.pptx）、TXT、Markdown（.md/.markdown）**：
+  - **解析**：PDF 读取文本层；DOCX 读取段落 + 表格 + 页眉页脚；PPTX 逐页读取所有文本框/表格文字；TXT/MD 直接读取；解析后的文本也会同步写入课程资料知识库（可在「对话」页问答或再次「从资料抽取」）；如果写入知识库失败，图谱抽取仍会继续并在结果中提示；
+  - **抽取主要知识点**：配置了真实大模型（`LLM_MOCK=false` 且填写 `LLM_API_KEY`）时，AI 专注提炼章节/标题级核心概念、关键方法/技术/工具及重要组成，避免普通修饰词、句子片段和同义词重复输出；未配置或接口异常时自动回退离线规则抽取（标题层级、定义句、列举项、关系动词等）；上传接口支持 `use_ai=false` 强制规则模式；
+  - **当前目录不重复**：AI 提示词会附带当前目录已有知识点，要求不要重复输出；合并阶段再做一次稳健去重，规范化大小写、空格、标点、全角/半角及括号别名（如「机器学习（ML）」同时匹配已有「机器学习」），命中已有知识点直接复用已有节点并保留原描述/关系，只新增真正的新概念；重复上传同一资料不会新增重复节点，最多补充缺失关系；
+  - 上传完成提示会显示本次新增知识点/关系数量、跳过的当前目录已有知识点数量；不同目录仍相互独立，同一知识点名称可以分别存在于不同目录；
+  - 旧版二进制 `.doc` / `.ppt` 不支持解析，接口和页面会提示先在 Office/WPS 中另存为 `.docx` / `.pptx` 再上传；纯图片扫描件无文本层时返回 422 提示；
+- **从资料抽取**：已有课程资料后，点击「从资料抽取」可选择「全部资料」或某一份资料。系统抽取知识点（名称、类型、描述）及有向关系（包含、属于、组成、基于、依赖、使用、相关等），并合并进**当前选中的分类目录**（同样使用上述目录内稳健去重，重复执行不会产生重复节点/关系）。
 - **浏览**：力导向布局自动排布，支持拖拽节点、拖动空白平移、滚轮/按钮缩放、适应窗口；节点大小反映关联数量，颜色区分类型，箭头表示关系方向。
 - **查看详情**：点击节点可看描述、所属目录、来源与所有关联关系，并可直接「向 AI 提问」跳回对话页提问；点击关系可看起止知识点。
 - **关键词搜索**：图谱画布左上角的搜索框支持按知识点**名称、描述、类型**进行关键词搜索（空格分隔多个关键词为 AND 语义，不区分大小写），命中的关键词会高亮显示，并在结果中标注所属目录、类型与描述摘要。
@@ -311,7 +317,7 @@ EMBEDDING_MOCK=false
 | --- | --- | --- |
 | GET | `/health` | 健康检查 |
 | GET | `/` | 服务信息 |
-| POST | `/api/documents/upload` | 上传 PDF/DOCX/TXT（multipart 字段 `file`） |
+| POST | `/api/documents/upload` | 上传资料入知识库（multipart 字段 `file`）：支持 PDF / DOCX / PPTX / TXT / MD |
 | POST | `/api/qa/ask` | 提问（JSON：`{"question": "..."}`），返回 `answer` 与 `sources` |
 | POST | `/api/qa/ask/stream` | 流式提问（SSE：`sources` → `token`… → `done`） |
 | GET | `/api/graph` | 获取知识图谱；`?directory_id=<id>` 指定分类目录（省略则返回默认首个目录），响应含 `nodes`、`edges`、`directories`、`directory_id`、`documents` |
@@ -320,7 +326,8 @@ EMBEDDING_MOCK=false
 | POST | `/api/graph/directories` | 新建分类目录（JSON：`{"name": "..."}`），返回新目录及其空图谱 |
 | PUT | `/api/graph/directories/{id}` | 重命名分类目录（JSON：`{"name": "..."}`） |
 | DELETE | `/api/graph/directories/{id}` | 删除分类目录；非空目录需 `?cascade=true` 确认级联删除，至少保留一个目录 |
-| POST | `/api/graph/extract` | 从资料抽取并合并（JSON：`{"source": null, "directory_id": null}`；`source` 为空表示全部资料，`directory_id` 指定目标目录，缺省为首个目录） |
+| POST | `/api/graph/extract` | 从资料抽取并合并（JSON：`{"source": null, "directory_id": null}`；`source` 为空表示全部资料，`directory_id` 指定目标目录，缺省为首个目录）。响应含 `created_nodes / created_edges / duplicate_nodes / duplicate_node_names / mode` |
+| POST | `/api/graph/upload` | 知识图谱页直接上传文件并抽取：multipart `file`（PDF/DOCX/PPTX/TXT/MD），可选 `directory_id`、`use_ai`（默认 true）、`add_to_kb`（默认 true，同时写入课程资料知识库）。返回当前目录图谱 + `created_nodes / created_edges / duplicate_nodes / duplicate_node_names / mode / uploaded{filename,ext,characters,chunks,kb_stored,kb_error}` |
 | DELETE | `/api/graph` | 清空图谱；`?directory_id=<id>` 仅清空该目录，省略则清空所有目录内容（保留目录） |
 | POST | `/api/graph/nodes` | 新增知识点（`name`、`description`、`category`、`directory_id`） |
 | PUT | `/api/graph/nodes/{id}` | 修改知识点（含 `directory_id` 可移动到其它目录，返回 `removed_edges`） |

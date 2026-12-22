@@ -185,10 +185,10 @@ onMounted(checkHealth)
     <ExamView v-if="tab === 'exam'" />
 
     <footer v-show="tab === 'chat'" class="inputbar">
-      <button class="icon-btn" title="上传课程资料（PDF/DOCX/TXT）" :disabled="uploading" @click="triggerUpload">
+      <button class="icon-btn" title="上传课程资料（PDF / Word / PPT / TXT / MD）" :disabled="uploading" @click="triggerUpload">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
       </button>
-      <input ref="fileInput" type="file" accept=".pdf,.docx,.txt" hidden @change="onUpload" />
+      <input ref="fileInput" type="file" accept=".pdf,.docx,.pptx,.txt,.md,.markdown" hidden @change="onUpload" />
       <div class="input-area">
         <textarea
           v-model="input"
