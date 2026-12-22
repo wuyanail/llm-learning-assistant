@@ -40,7 +40,7 @@ export const updateAuthUser = (id, payload) => http.patch(`/api/auth/users/${id}
 export const deleteAuthUser = (id) => http.delete(`/api/auth/users/${id}`)
 
 export const health = () => http.get('/health')
-export const ask = (question) => http.post('/api/qa/ask', { question })
+export const ask = (question, history = []) => http.post('/api/qa/ask', { question, history })
 export const upload = (file) => {
   const fd = new FormData()
   fd.append('file', file)
@@ -137,12 +137,12 @@ export const reviewAdminGraphShare = (id, payload) => http.post(`/api/admin/grap
  * 流式问答：通过 fetch + ReadableStream 读取后端 SSE。
  * 回调：onSources(来源数组) / onToken(文本片段) / onDone()
  */
-export async function askStream(question, { onSources, onToken, onDone } = {}) {
+export async function askStream(question, { onSources, onToken, onDone, history = [] } = {}) {
   const token = localStorage.getItem('llm_auth_token')
   const resp = await fetch('/api/qa/ask/stream', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    body: JSON.stringify({ question }),
+    body: JSON.stringify({ question, history }),
   })
   if (!resp.ok || !resp.body) {
     let detail = resp.statusText

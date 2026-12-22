@@ -120,12 +120,22 @@ async function send() {
     input.value = ''
     autoReset()
     await appendChatMessage(chatId, { role: 'user', content: q }).catch(() => {})
+    // 取当前聊天此前的多轮上下文（不含刚加入的用户消息、流式占位/系统提示/失败提示）
+    const history = messages.value
+      .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content && !m.streaming && !m.content.startsWith('⚠️'))
+      .slice(-12)
+      .map((m) => ({ role: m.role, content: m.content.slice(0, 8000) }))
+    // 注意：上面 push('user', q) 已经执行，所以 history 不包含当前 q（已经在末尾）；后端也有去重保护
+    if (history.length && history[history.length - 1].role === 'user' && history[history.length - 1].content.trim() === q) {
+      history.pop()
+    }
     const idx = messages.value.length
     messages.value.push({ id: ++msgId, role: 'assistant', content: '', sources: [], time: now(), streaming: true })
     const msg = () => messages.value[idx]
     await scrollToBottom()
     try {
       await askStream(q, {
+        history,
         onSources: (sources) => { msg().sources = sources },
         onToken: (token) => { msg().content += token; scrollToBottom() },
         onDone: () => { msg().streaming = false; scrollToBottom() },

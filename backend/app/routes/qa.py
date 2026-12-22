@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import json
+import re
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -17,6 +18,8 @@ router = APIRouter()
 
 class AskRequest(BaseModel):
     question: str
+    # 当前聊天的历史消息（只接受 user / assistant，后端会清洗并截取最近轮次）
+    history: list[dict] = []
 
 
 def _retrieve(question: str) -> tuple[list[str], list[dict]]:
@@ -39,28 +42,41 @@ def _retrieve(question: str) -> tuple[list[str], list[dict]]:
 
 @router.post("/qa/ask")
 def ask(req: AskRequest) -> dict:
-    documents, sources = _retrieve(req.question)
-    if not documents:
-        return {"answer": "知识库为空，请先上传课程资料。", "sources": []}
-    answer = answer_question(req.question, documents)
-    return {"answer": answer, "sources": sources}
+    question = (req.question or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="问题不能为空")
+    # 有检索资料时作为可选参考资料；没有资料或资料无关时也照常使用通用 AI 回答
+    documents, sources = _retrieve(question)
+    answer = answer_question(question, documents, history=req.history)
+    return {"answer": answer, "sources": _cited_sources(answer, sources)}
 
 
 def _sse(payload: dict) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _cited_sources(answer: str, sources: list[dict]) -> list[dict]:
+    """仅保留回答中实际标注了 [来源N] 的检索来源，普通对话不使用资料时不展示无关 PDF。"""
+    used = {int(n) for n in re.findall(r"\[来源\s*(\d+)\]", answer or "")}
+    return [s for i, s in enumerate(sources, 1) if i in used]
+
+
 @router.post("/qa/ask/stream")
 def ask_stream(req: AskRequest) -> StreamingResponse:
-    documents, sources = _retrieve(req.question)
+    question = (req.question or "").strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="问题不能为空")
+    documents, sources = _retrieve(question)
 
     def gen():
         yield _sse({"type": "sources", "sources": sources})
-        if not documents:
-            yield _sse({"type": "token", "content": "知识库为空，请先上传课程资料。"})
-        else:
-            for chunk in stream_answer(req.question, documents):
-                yield _sse({"type": "token", "content": chunk})
+        # 资料只是可选增强：无论是否有资料，都走同一套通用 AI 回答（模型可忽略无关资料）
+        chunks: list[str] = []
+        for chunk in stream_answer(question, documents, history=req.history):
+            chunks.append(chunk)
+            yield _sse({"type": "token", "content": chunk})
+        # 结束后补发筛选后的来源：只保留回答中真正引用到的 [来源N]，没有引用则为空
+        yield _sse({"type": "sources", "sources": _cited_sources("".join(chunks), sources)})
         yield _sse({"type": "done"})
 
     return StreamingResponse(
