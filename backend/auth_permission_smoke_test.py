@@ -59,17 +59,25 @@ try:
     # 错误密码
     assert c.post("/api/auth/login", json={"username": "admin", "password": "wrong"}).status_code == 401
 
-    # 3) 注册两个普通用户
-    r = c.post("/api/auth/register", json={"username": "alice", "password": "alice123", "display_name": "Alice"})
+    # 3) 公开注册已关闭：账号统一由管理员创建；初始管理员可创建新的管理员账号
+    r = c.post("/api/auth/register", json={"username": "publicuser", "password": "public123", "display_name": "公开注册"})
+    assert r.status_code == 403 and "管理员" in r.json()["detail"]
+    r = c.post("/api/auth/users", headers=H(admin_token), json={"username": "alice", "password": "alice123", "display_name": "Alice", "role": "user"})
     assert r.status_code == 200, r.text
-    alice_token, alice = r.json()["token"], r.json()["user"]
-    assert alice["role"] == "user"
-    r = c.post("/api/auth/register", json={"username": "bob", "password": "bob12345", "display_name": "Bob"})
+    alice = r.json()["user"]
+    alice_token, alice_login = login("alice", "alice123")
+    assert alice["role"] == "user" and alice_login["id"] == alice["id"]
+    r = c.post("/api/auth/users", headers=H(admin_token), json={"username": "bob", "password": "bob12345", "display_name": "Bob", "role": "user"})
     assert r.status_code == 200, r.text
-    bob_token, bob = r.json()["token"], r.json()["user"]
-    assert c.post("/api/auth/register", json={"username": "alice", "password": "xxxxxx"}).status_code == 400
-    assert c.post("/api/auth/register", json={"username": "x", "password": "123456"}).status_code == 400
-    assert c.post("/api/auth/register", json={"username": "shortpw", "password": "123"}).status_code == 400
+    bob = r.json()["user"]
+    bob_token, _ = login("bob", "bob12345")
+    # 初始管理员创建新的管理员账号，新管理员可登录并访问管理员接口
+    r = c.post("/api/auth/users", headers=H(admin_token), json={"username": "manager", "password": "manager123", "display_name": "新管理员", "role": "admin"})
+    assert r.status_code == 200, r.text
+    manager = r.json()["user"]
+    assert manager["role"] == "admin"
+    manager_token, manager_login = login("manager", "manager123")
+    assert manager_login["role"] == "admin" and c.get("/api/auth/users", headers=H(manager_token)).status_code == 200
     # 普通用户不可访问管理员接口
     assert c.get("/api/auth/users", headers=H(alice_token)).status_code == 403
     assert c.post("/api/auth/users", headers=H(alice_token), json={"username": "hacker", "password": "123456"}).status_code == 403
@@ -85,11 +93,16 @@ try:
     r = c.patch(f"/api/auth/users/{charlie['id']}", headers=H(admin_token), json={"active": True, "password": "newcharlie123", "display_name": "Charlie2"})
     assert r.status_code == 200
     assert login("charlie", "newcharlie123")[1]["display_name"] == "Charlie2"
-    # 不能禁用/降级唯一管理员
-    r = c.patch(f"/api/auth/users/{admin['id']}", headers=H(admin_token), json={"active": False})
+    # 有两个管理员时可以把原管理员降为普通用户；此时 manager 成为唯一管理员，不能再禁用/降级自己
+    r = c.patch(f"/api/auth/users/{admin['id']}", headers=H(manager_token), json={"role": "user"})
+    assert r.status_code == 200 and r.json()["user"]["role"] == "user"
+    r = c.patch(f"/api/auth/users/{manager['id']}", headers=H(manager_token), json={"active": False})
     assert r.status_code == 400
-    r = c.patch(f"/api/auth/users/{admin['id']}", headers=H(admin_token), json={"role": "user"})
+    r = c.patch(f"/api/auth/users/{manager['id']}", headers=H(manager_token), json={"role": "user"})
     assert r.status_code == 400
+    # 恢复原管理员角色
+    r = c.patch(f"/api/auth/users/{admin['id']}", headers=H(manager_token), json={"role": "admin"})
+    assert r.status_code == 200 and r.json()["user"]["role"] == "admin"
     # 修改自己的密码
     assert c.post("/api/auth/change-password", headers=H(bob_token), json={"old_password": "bob12345", "new_password": "bobnew123"}).status_code == 200
     assert c.post("/api/auth/change-password", headers=H(bob_token), json={"old_password": "bad", "new_password": "whatever"}).status_code == 400
@@ -215,6 +228,34 @@ try:
     # 管理员可编辑答案
     r = c.put(f"/api/question-bank/questions/{qid}", headers=H(admin_token), json={"stem": q_payload["stem"], "options": q_payload["options"], "answer": "C", "explanation": "管理员修订后的解析。"})
     assert r.status_code == 200 and r.json()["question"]["answer"] == "C"
+
+    # 9.5) 管理员可清除「需人工核对」：逐题已核对 + 一键清除全部
+    incomplete = {
+        "part_code": "ds", "chapter_key": "9", "chapter_title": "核对测试",
+        "stem": "待人工核对的图片题", "options": ["", "", "", ""], "answer": "A", "explanation": "",
+    }
+    r = c.post("/api/question-bank/questions", headers=H(admin_token), json=incomplete)
+    assert r.status_code == 200, r.text
+    review_qid = r.json()["question"]["id"]
+    assert r.json()["question"]["needs_review"] is True
+    assert r.json()["stats"]["needs_review"] >= 1
+    assert c.post(f"/api/question-bank/questions/{review_qid}/review", headers=H(alice_token), json={"needs_review": False}).status_code == 403
+    assert c.post("/api/question-bank/reviews/clear", headers=H(alice_token)).status_code == 403
+    r = c.post(f"/api/question-bank/questions/{review_qid}/review", headers=H(admin_token), json={"needs_review": False})
+    assert r.status_code == 200, r.text
+    assert r.json()["question"]["needs_review"] is False
+    assert r.json()["stats"]["needs_review"] == 0
+    assert all(s["needs_review_count"] == 0 for s in r.json()["sources"])
+    # 再建两道待核对题，测试一键清除
+    for i in range(2):
+        r = c.post("/api/question-bank/questions", headers=H(admin_token), json={**incomplete, "stem": f"待人工核对题 {i + 1}"})
+        assert r.status_code == 200 and r.json()["question"]["needs_review"] is True
+    assert c.get("/api/question-bank/stats", headers=H(admin_token)).json()["stats"]["needs_review"] == 2
+    r = c.post("/api/question-bank/reviews/clear", headers=H(admin_token))
+    assert r.status_code == 200 and r.json()["cleared_count"] == 2
+    assert r.json()["stats"]["needs_review"] == 0
+    all_items = c.get("/api/question-bank/questions", params={"page_size": 100}, headers=H(admin_token)).json()["items"]
+    assert all(not x["needs_review"] for x in all_items)
 
     # 10) 题目提交申请：用户可提交；管理员审核；通过后进入题库可见
     sub_payload = {

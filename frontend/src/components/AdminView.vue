@@ -165,7 +165,7 @@ onMounted(refreshAll)
     <!-- 用户管理 -->
     <section v-if="active === 'users'" class="admin-panel">
       <div class="panel-head">
-        <div><h3>账号列表</h3><p>管理员可创建账号、停用/启用账号、调整角色、重置密码；至少保留一个启用管理员。</p></div>
+        <div><h3>账号列表</h3><p>所有账号由管理员创建：初始管理员可在此新建新的管理员或普通用户账号，并停用/启用账号、调整角色、重置密码；至少保留一个启用管理员。</p></div>
       </div>
       <div class="create-user-row">
         <input v-model="newUser.username" type="text" placeholder="新用户名（2~24 位）" maxlength="24" />

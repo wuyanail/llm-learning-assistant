@@ -12,7 +12,6 @@ import QuestionBankView from './components/QuestionBankView.vue'
 const tab = ref('chat') // 'chat' | 'graph' | 'bank' | 'exam' | 'admin'
 const currentUser = ref(null)
 const authLoading = ref(true)
-const allowRegistration = ref(true)
 const isAdmin = computed(() => currentUser.value?.role === 'admin')
 const userInitial = computed(() => (currentUser.value?.display_name || currentUser.value?.username || 'U').slice(0, 1).toUpperCase())
 const pwdModal = ref(false)
@@ -143,7 +142,6 @@ async function loadAuth() {
   try {
     const r = await getAuthMe()
     currentUser.value = r.data.user || null
-    allowRegistration.value = r.data.allow_registration !== false
     if (!currentUser.value) localStorage.removeItem('llm_auth_token')
   } catch (e) {
     currentUser.value = null
@@ -215,7 +213,7 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
     正在检查登录状态…
   </div>
   <AuthView
-    v-else-if="!currentUser" :allow-registration="allowRegistration"
+    v-else-if="!currentUser"
     @authenticated="onAuthenticated"
   />
   <div v-else class="app" :class="{ wide: tab !== 'chat' }">

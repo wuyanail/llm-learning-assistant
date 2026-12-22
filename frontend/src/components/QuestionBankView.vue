@@ -4,6 +4,7 @@ import {
   getQuestionBankStats, listQuestionBank, importQuestionBank, deleteQuestionBankSource,
   createQuestionBankQuestion, updateQuestionBankQuestion, uploadQuestionBankImage, deleteQuestionBankImage,
   getQuestionBankQuestion, submitQuestionBankQuestion, getMyQuestionBankSubmissions,
+  setQuestionBankReview, clearQuestionBankReviews,
 } from '../api'
 
 const props = defineProps({ user: { type: Object, default: null } })
@@ -83,6 +84,9 @@ const previewImage = ref(null)
 
 // 普通用户：答案折叠展开（点击时再读取详情接口）
 const answerLoading = reactive({})
+// 管理员：清除需人工核对标记
+const reviewBusy = reactive({})
+const clearingReviews = ref(false)
 
 // 普通用户：题目提交申请
 const submitModal = ref(null) // { part_code, chapter_key, chapter_title, stem, options[4], answer, explanation }
@@ -323,6 +327,40 @@ async function toggleAnswer(q) {
     showToast('获取答案与解析失败：' + errMsg(e), 'err')
   } finally {
     delete answerLoading[q.id]
+  }
+}
+
+// 管理员：逐题标为已核对 / 一键清除全部需人工核对
+async function markReviewed(q) {
+  if (!isAdmin.value || reviewBusy[q.id]) return
+  reviewBusy[q.id] = true
+  try {
+    const r = await setQuestionBankReview(q.id, false)
+    updateQuestionInList(r.data.question)
+    if (r.data.stats) stats.value = r.data.stats
+    if (r.data.sources) sources.value = r.data.sources
+    showToast('已标记为已核对，需人工核对标记已清除')
+    await loadQuestions()
+  } catch (e) {
+    showToast('标记已核对失败：' + errMsg(e), 'err')
+  } finally {
+    delete reviewBusy[q.id]
+  }
+}
+
+async function clearAllReviews() {
+  if (!isAdmin.value || clearingReviews.value || !stats.value.needs_review) return
+  clearingReviews.value = true
+  try {
+    const r = await clearQuestionBankReviews()
+    if (r.data.stats) stats.value = r.data.stats
+    if (r.data.sources) sources.value = r.data.sources
+    showToast(`已清除 ${r.data.cleared_count} 道题的需人工核对标记`)
+    await loadQuestions()
+  } catch (e) {
+    showToast('清除全部核对标记失败：' + errMsg(e), 'err')
+  } finally {
+    clearingReviews.value = false
   }
 }
 
@@ -774,6 +812,11 @@ onBeforeUnmount(() => {
           <div class="browser-head-right">
             <button v-if="isAdmin" class="btn small primary new-q-btn" @click="openCreateQuestion">＋ 新增题目</button>
             <button v-else class="btn small primary new-q-btn" @click="openSubmitQuestion">＋ 提交题目</button>
+            <button
+              v-if="isAdmin && stats.needs_review > 0" class="btn small review-clear-btn"
+              :disabled="clearingReviews" title="把所有题目标记为已核对，清除需人工核对计数"
+              @click="clearAllReviews"
+            >{{ clearingReviews ? '清除中…' : `✓ 全部标为已核对（${stats.needs_review}）` }}</button>
             <div class="part-tabs">
               <button class="part-tab" :class="{ active: filters.part === '' }" @click="changePart('')">全部 <b>{{ stats.total_questions }}</b></button>
               <button
@@ -850,6 +893,7 @@ onBeforeUnmount(() => {
               </template>
               <span class="q-spacer"></span>
               <template v-if="isAdmin">
+                <button v-if="q.needs_review" class="q-act review-ok" :disabled="reviewBusy[q.id]" @click="markReviewed(q)">{{ reviewBusy[q.id] ? '处理中…' : '✓ 标记已核对' }}</button>
                 <button class="q-act" @click="openEditQuestion(q)">✎ 编辑</button>
                 <button class="q-act img" @click="openImageModal(q)">图片管理{{ imageCount(q) ? '（' + imageCount(q) + '）' : '' }}</button>
               </template>
@@ -1369,6 +1413,11 @@ onBeforeUnmount(() => {
 .q-act:hover { border-color: #93c5fd; color: #1d4ed8; background: #f8fbff; }
 .q-act.img { color: #0f766e; border-color: #99f6e4; background: #f0fdfa; }
 .q-act.img:hover { background: #ccfbf1; color: #0f766e; }
+.q-act.review-ok { color: #047857; border-color: #6ee7b7; background: #ecfdf5; font-weight: 600; }
+.q-act.review-ok:hover { background: #d1fae5; color: #065f46; }
+.q-act:disabled { opacity: 0.5; cursor: wait; }
+.review-clear-btn { background: #ecfdf5; border-color: #6ee7b7; color: #047857; font-weight: 600; }
+.review-clear-btn:hover:not(:disabled) { background: #d1fae5; border-color: #34d399; }
 .q-explanation { margin-top: 9px; padding: 10px 12px; background: #f8fafc; border: 1px solid #e8edf4; border-radius: 9px; }
 .q-exp-title { font-size: 11.5px; font-weight: 700; color: #1d4ed8; margin-bottom: 4px; }
 .q-exp-text { font-size: 12.5px; color: #475569; line-height: 1.85; white-space: pre-wrap; word-break: break-word; }

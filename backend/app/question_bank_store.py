@@ -487,6 +487,27 @@ class QuestionBankStore:
         self._refresh_source_stats(source_id)
         return self.get_question(qid)
 
+    def set_question_needs_review(self, qid: str, needs_review: bool) -> dict | None:
+        existing = self.get_question(qid)
+        if not existing:
+            return None
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE questions SET needs_review = ? WHERE id = ?",
+                (1 if needs_review else 0, qid),
+            )
+        self._refresh_source_stats(existing["source_id"])
+        return self.get_question(qid)
+
+    def clear_all_needs_review(self) -> int:
+        with self._lock, self._conn() as conn:
+            source_rows = conn.execute("SELECT DISTINCT source_id FROM questions WHERE needs_review = 1").fetchall()
+            cur = conn.execute("UPDATE questions SET needs_review = 0 WHERE needs_review = 1")
+            cleared = cur.rowcount or 0
+        for row in source_rows:
+            self._refresh_source_stats(row["source_id"])
+        return cleared
+
     def update_question_content(self, qid: str, payload: dict) -> dict | None:
         existing = self.get_question(qid)
         if not existing:

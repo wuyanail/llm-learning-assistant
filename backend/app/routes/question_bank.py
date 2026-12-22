@@ -50,6 +50,10 @@ class SubmissionReviewRequest(BaseModel):
     note: str = ""
 
 
+class QuestionReviewRequest(BaseModel):
+    needs_review: bool = False
+
+
 def _uploads_dir() -> Path:
     return get_settings().data_dir / "uploads" / "question_bank"
 
@@ -169,6 +173,26 @@ def question_bank_update_question(question_id: str, req: QuestionContentRequest,
     if not q:
         raise HTTPException(status_code=404, detail="题目不存在")
     return {"question": q, "stats": store.get_stats(), "sources": store.list_sources()}
+
+
+@router.post("/question-bank/questions/{question_id}/review")
+def question_bank_set_review(question_id: str, req: QuestionReviewRequest, request: Request) -> dict:
+    """管理员：手动标记题目为已核对（清除需人工核对）或重新标记待核对。"""
+    require_admin(request)
+    store = get_question_bank_store()
+    q = store.set_question_needs_review(question_id, req.needs_review)
+    if not q:
+        raise HTTPException(status_code=404, detail="题目不存在")
+    return {"question": q, "stats": store.get_stats(), "sources": store.list_sources()}
+
+
+@router.post("/question-bank/reviews/clear")
+def question_bank_clear_reviews(request: Request) -> dict:
+    """管理员：一键清除全部题目的「需人工核对」标记。"""
+    require_admin(request)
+    store = get_question_bank_store()
+    cleared = store.clear_all_needs_review()
+    return {"cleared_count": cleared, "stats": store.get_stats(), "sources": store.list_sources()}
 
 
 @router.post("/question-bank/questions/{question_id}/images")

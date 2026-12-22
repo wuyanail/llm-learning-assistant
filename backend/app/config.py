@@ -36,7 +36,8 @@ class Settings(BaseSettings):
     auth_required: bool = True
     admin_username: str = "admin"
     admin_password: str = "admin123456"
-    allow_registration: bool = True
+    # 账号统一由管理员创建：默认关闭公开注册；如需临时开放可设 ALLOW_REGISTRATION=true
+    allow_registration: bool = False
 
     # 检索参数
     chunk_size: int = 500

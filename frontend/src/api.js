@@ -115,6 +115,8 @@ export const uploadQuestionBankImage = (questionId, target, files) => {
   return http.post(`/api/question-bank/questions/${questionId}/images`, form, { timeout: 120000 })
 }
 export const deleteQuestionBankImage = (imageId) => http.delete(`/api/question-bank/images/${imageId}`)
+export const setQuestionBankReview = (id, needs_review = false) => http.post(`/api/question-bank/questions/${id}/review`, { needs_review })
+export const clearQuestionBankReviews = () => http.post('/api/question-bank/reviews/clear')
 
 // 图谱共享 / 管理员审核
 export const submitGraphDirectoryShare = (id) => http.post(`/api/graph/directories/${id}/share`)

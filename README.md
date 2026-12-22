@@ -164,10 +164,10 @@ EMBEDDING_MOCK=false
 
 ## 账号、角色与权限
 
-系统默认开启登录（除 `/health`、登录/注册等少数公开接口外，所有 `/api/*` 都需要登录）：
+系统默认开启登录（除 `/health`、登录、当前登录态查询等少数公开接口外，所有 `/api/*` 都需要登录）：
 
 - **首次启动默认管理员**：用户名 `admin`，默认密码 `admin123456`（可通过环境变量 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 修改默认值；首次启动会在 `backend/data/store/auth.sqlite3` 创建管理员；**登录后请点击右上角「修改密码」修改默认密码**）。
-- **普通用户注册**：登录页可自行注册普通用户（用户名 2~24 位，密码至少 6 位）；管理员也可在「管理 → 用户管理」创建账号、停用/启用、调整管理员/普通用户角色、重置密码、删除用户（至少保留一个启用的管理员；仍有图谱目录的用户需先处理图谱）。
+- **账号统一由管理员创建（默认关闭公开注册）**：登录页只提供账号登录，不提供注册入口；初始管理员登录后可在「管理 → 用户管理」创建新的**管理员**或普通用户账号（用户名 2~24 位，密码至少 6 位），并可停用/启用、调整角色、重置密码、删除用户（至少保留一个启用的管理员；仍有图谱目录的用户需先处理图谱）。只有设置 `ALLOW_REGISTRATION=true` 时才会临时开放 `POST /api/auth/register`（默认 403）。登录页账号说明会提示：管理员账号由初始管理员在用户管理中创建。
 - **顶部用户栏**：显示当前用户显示名与角色，可修改自己的密码、退出登录。普通用户没有「管理」标签；管理员才有。
 - **系统知识图谱（所有用户可见）**：升级前已有的所有图谱目录、节点、关系自动迁移为「系统图谱」（`owner_id=''`，`share_status='approved'`），所有登录用户可浏览、搜索、查看 AI 讲解并用于组卷；**仅管理员可修改**（上传/抽取、增删改节点关系、重命名/清空/删除系统目录）。普通用户在系统图谱上看到只读提示，写操作按钮禁用，后端返回 403。
 - **用户私有图谱**：普通用户可在知识图谱页左侧「＋」新建自己的目录（自动成为私有图谱，仅自己可见可编辑）；其他用户和管理员均不能通过常规图谱/搜索/组卷接口访问私有目录。每个用户可拥有多个私有图谱。
@@ -177,6 +177,7 @@ EMBEDDING_MOCK=false
   - 管理员：可上传/导入题目 PDF 对、手动新增/编辑题目、管理题目图片、删除来源、查看所有题目答案与解析；
   - 普通用户：可浏览所有题库题目、按题库组卷；**列表接口不返回答案和解析**，题卡显示「答案与解析已隐藏」，点击「查看答案与解析」才调用详情接口按需展示（可再收起）；普通用户没有上传/新增/编辑/图片管理/删除入口，后端对应写接口也仅管理员可用（403）；
   - **用户题目提交**：普通用户可点击「＋ 提交题目」填写科目、章节、题干、A/B/C/D 选项、答案、解析，提交后进入「待审核」，可在「我的提交记录」查看状态和审核备注；管理员在「管理 → 题目审核」查看完整题目/答案/解析，选择通过（自动创建为题库题目，进入公共题库）或驳回；不能重复审核已处理的申请。
+  - **清除「需人工核对」标记**：管理员在题卡上对标记为「需人工核对」的题目可点击「✓ 标记已核对」（仅清除人工核对提示，不改题干/选项/答案/解析，也不会把缺内容题目加入可自动判分组卷池）；题库浏览区右上角还有「✓ 全部标为已核对（N）」可一键清除全部待核对标记。题目统计与来源统计会同步更新；普通用户无权清除（403）。
 - **考试范围与历史隔离**：组卷配置与出题只使用当前用户可见的图谱（系统 + 自己的 + 已通过共享的）；不能使用他人私有/待审核/被驳回的图谱出题。考试记录归属创建者；普通用户看不到/打不开别人的试卷，管理员仅可访问自己的和升级前遗留的历史试卷。
 - **测试/本地演示**：可设置环境变量 `AUTH_REQUIRED=false` 跳过登录（测试中以内置管理员上下文运行）；默认 `AUTH_REQUIRED=true`。
 
@@ -343,7 +344,7 @@ EMBEDDING_MOCK=false
 | GET | `/` | 服务信息 |
 | GET | `/api/auth/me` | 当前登录态（无需登录也可调用）：返回 `authenticated / user / auth_required / allow_registration` |
 | POST | `/api/auth/login` | 登录（JSON：`username`、`password`）；返回 `token`（同时写入 `llm_session` HttpOnly Cookie）与 `user` |
-| POST | `/api/auth/register` | 注册普通用户（JSON：`username`、`password`、`display_name`）；自动登录并返回 `token/user` |
+| POST | `/api/auth/register` | 公开注册默认**关闭**（返回 403）；账号统一由管理员在 `/api/auth/users` 创建。仅当设置 `ALLOW_REGISTRATION=true` 时允许自行注册普通用户（JSON：`username`、`password`、`display_name`） |
 | POST | `/api/auth/logout` | 退出登录并注销当前会话 / 删除 Cookie |
 | POST | `/api/auth/change-password` | 修改自己的密码（JSON：`old_password`、`new_password`） |
 | GET/POST | `/api/auth/users` | 管理员：用户列表 / 创建用户（JSON：`username`、`password`、`display_name`、`role=user\|admin`） |
@@ -392,6 +393,8 @@ EMBEDDING_MOCK=false
 | GET | `/api/question-bank/submissions/mine` | 普通用户查看自己提交的题目申请与审核状态/备注 |
 | GET | `/api/question-bank/submissions` | 管理员：题目申请列表（`?status=pending\|approved\|rejected`） |
 | POST | `/api/question-bank/submissions/{id}/review` | 管理员：审核题目申请（JSON：`{"action":"approve"\|"reject","note":"..."}`）；通过后题目自动进入公共题库，不能重复审核 |
+| POST | `/api/question-bank/questions/{id}/review` | 管理员：手动标记题目已核对/待核对（JSON：`{"needs_review": false}` 清除需人工核对；`true` 重新标记）；返回题目与更新后的统计/来源列表 |
+| POST | `/api/question-bank/reviews/clear` | 管理员：一键清除全部题目的需人工核对标记；返回 `cleared_count` 与最新统计/来源列表 |
 | POST | `/api/question-bank/questions/{id}/images` | 管理员：为题目上传图片附件（multipart：`target` = `stem`/`option:A`-`option:D`/`explanation`，`files` 可多个文件一次多张）；支持 PNG/JPG/WEBP/GIF/BMP、单张≤8MB、每个位置≤10张、单题≤30张 |
 | GET | `/api/question-bank/images/{id}` | 读取题目图片附件（inline，可在 img 标签直接引用） |
 | DELETE | `/api/question-bank/images/{id}` | 管理员：删除某张题目图片并重新计算题目完整性 |
