@@ -1,5 +1,5 @@
 <script setup>
-import { ref, reactive, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import {
   health, askStream, upload, getAuthMe, logoutAccount, changeOwnPassword, cancelOwnAccount,
 } from './api'
@@ -10,6 +10,7 @@ import ExamView from './components/ExamView.vue'
 import QuestionBankView from './components/QuestionBankView.vue'
 
 const tab = ref('chat') // 'chat' | 'graph' | 'bank' | 'exam' | 'admin'
+const sidebarOpen = ref(false)
 const currentUser = ref(null)
 const authLoading = ref(true)
 const isAdmin = computed(() => currentUser.value?.role === 'admin')
@@ -19,6 +20,9 @@ const pwdError = ref('')
 const pwdBusy = ref(false)
 const pwdForm = reactive({ old_password: '', new_password: '', confirm: '' })
 const canCancelOwn = computed(() => currentUser.value?.role === 'admin' && !currentUser.value?.is_super_admin)
+const pageTitle = computed(() => ({
+  chat: '对话', graph: '知识图谱', bank: '题目仓库', exam: '模拟考试', admin: '系统管理',
+}[tab.value] || '对话'))
 const cancelModal = ref(false)
 const cancelPassword = ref('')
 const cancelError = ref('')
@@ -32,6 +36,13 @@ const chatEl = ref(null)
 const fileInput = ref(null)
 
 let msgId = 0
+
+function selectTab(next) {
+  tab.value = next
+  sidebarOpen.value = false
+}
+
+watch(tab, () => { sidebarOpen.value = false })
 
 function now() {
   return new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
@@ -247,24 +258,45 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
     v-else-if="!currentUser"
     @authenticated="onAuthenticated"
   />
-  <div v-else class="app" :class="{ wide: tab !== 'chat' }">
-    <header class="topbar">
+  <div v-else class="app" :class="{ 'sidebar-open': sidebarOpen }">
+    <div v-if="sidebarOpen" class="sidebar-backdrop" @click="sidebarOpen = false"></div>
+    <aside class="sidebar">
       <div class="brand">
         <span class="logo">AI</span>
-        <span class="title">LLM 学习助手</span>
-        <span class="status" :class="{ on: connected === true, off: connected === false }">
-          <i class="dot"></i>{{ connected === true ? '在线' : connected === false ? '离线' : '连接中' }}
-        </span>
+        <div class="brand-text">
+          <b>LLM 学习助手</b>
+          <small>Learning Workspace</small>
+        </div>
       </div>
-      <nav class="tabs">
-        <button class="tab" :class="{ active: tab === 'chat' }" @click="tab = 'chat'">对话</button>
-        <button class="tab" :class="{ active: tab === 'graph' }" @click="tab = 'graph'">知识图谱</button>
-        <button class="tab" :class="{ active: tab === 'bank' }" @click="tab = 'bank'">题库</button>
-        <button class="tab" :class="{ active: tab === 'exam' }" @click="tab = 'exam'">考试</button>
-        <button v-if="isAdmin" class="tab" :class="{ active: tab === 'admin' }" @click="tab = 'admin'">管理</button>
+
+      <div class="side-section">工作台</div>
+      <nav class="tabs side-nav" aria-label="主导航">
+        <button class="tab side-tab" :class="{ active: tab === 'chat' }" @click="selectTab('chat')">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8M8 13h5"/></svg>
+          <span>对话</span>
+        </button>
+        <button class="tab side-tab" :class="{ active: tab === 'graph' }" @click="selectTab('graph')">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="2.6"/><circle cx="6" cy="12" r="2.6"/><circle cx="18" cy="19" r="2.6"/><path d="m8.4 10.8 7.2-4.5M8.4 13.2l7.2 4.5"/></svg>
+          <span>知识图谱</span>
+        </button>
+        <button class="tab side-tab" :class="{ active: tab === 'bank' }" @click="selectTab('bank')">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M8 7h8M8 11h6"/></svg>
+          <span>题目仓库</span>
+        </button>
+        <button class="tab side-tab" :class="{ active: tab === 'exam' }" @click="selectTab('exam')">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1M9 11l2 2 4-4M9 17h6"/></svg>
+          <span>模拟考试</span>
+        </button>
+        <button v-if="isAdmin" class="tab side-tab" :class="{ active: tab === 'admin' }" @click="selectTab('admin')">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>系统管理</span>
+        </button>
       </nav>
-      <div class="topbar-right">
-        <button v-if="tab === 'chat'" class="ghost" @click="clearChat">清空</button>
+
+      <div class="side-spacer"></div>
+
+      <div class="side-footer">
+        <div class="side-section">当前账号</div>
         <div class="user-chip" :title="`${currentUser.username} · ${currentUser.role_label}`">
           <span class="user-ava">{{ userInitial }}</span>
           <span class="user-meta">
@@ -272,11 +304,32 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
             <small>{{ currentUser.role_label }}</small>
           </span>
         </div>
-        <button class="ghost" @click="openPwdModal">修改密码</button>
-        <button v-if="canCancelOwn" class="ghost cancel-account-btn" title="注销当前管理员账号（停用并退出登录）" @click="openCancelModal">注销账号</button>
-        <button class="ghost" @click="doLogout">退出</button>
+        <div class="side-utils">
+          <button class="ghost side-util" @click="openPwdModal">修改密码</button>
+          <button v-if="canCancelOwn" class="ghost side-util cancel-account-btn" title="注销当前管理员账号（停用并退出登录）" @click="openCancelModal">注销账号</button>
+          <button class="ghost side-util" @click="doLogout">退出登录</button>
+        </div>
       </div>
-    </header>
+    </aside>
+
+    <div class="main-col">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="sidebar-toggle" aria-label="打开导航" @click="sidebarOpen = true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          </button>
+          <div class="page-heading">
+            <span class="page-kicker">LLM 学习助手</span>
+            <h1 class="page-title">{{ pageTitle }}</h1>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <span class="status" :class="{ on: connected === true, off: connected === false }">
+            <i class="dot"></i>{{ connected === true ? '在线' : connected === false ? '离线' : '连接中' }}
+          </span>
+          <button v-if="tab === 'chat'" class="ghost topbar-clear" @click="clearChat">清空对话</button>
+        </div>
+      </header>
 
     <main v-show="tab === 'chat'" ref="chatEl" class="chat">
       <template v-for="m in messages" :key="m.id">
@@ -332,6 +385,7 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
         <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
       </button>
     </footer>
+    </div>
   </div>
 
   <!-- 管理员自行注销账号 -->
@@ -376,35 +430,110 @@ body {
 
 .app {
   display: flex;
-  flex-direction: column;
-  height: 100%;
-  max-width: 860px;
-  margin: 0 auto;
-  background: #f7f8fa;
-  box-shadow: 0 0 30px rgba(0, 0, 0, 0.06);
-  transition: max-width 0.2s ease;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  max-width: none;
+  margin: 0;
+  background: #fff;
+  color: #0d0d0d;
+  overflow: hidden;
 }
-.app.wide { max-width: 1180px; }
 .auth-boot { min-height: 100vh; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 13px; color: #64748b; background: #f4f7fb; }
 .auth-boot-spinner { width: 16px; height: 16px; border: 2px solid #cbd5e1; border-top-color: #2563eb; border-radius: 50%; animation: auth-boot-spin 0.8s linear infinite; }
 @keyframes auth-boot-spin { to { transform: rotate(360deg); } }
 
-/* 顶栏 */
+/* ChatGPT 风格左侧导航栏 */
+.sidebar {
+  width: 256px;
+  flex: none;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 10px 10px;
+  box-sizing: border-box;
+  background: #f9f9f9;
+  border-right: 1px solid #ececec;
+  z-index: 100;
+}
+.sidebar-backdrop { display: none; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 6px 8px 15px; }
+.logo {
+  width: 34px; height: 34px; flex: none;
+  display: grid; place-items: center;
+  background: #0d0d0d;
+  color: #fff; font-weight: 800; font-size: 13px;
+  border-radius: 10px;
+  letter-spacing: 0.02em;
+}
+.brand-text { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
+.brand-text b { font-size: 14.5px; font-weight: 700; color: #0d0d0d; }
+.brand-text small { font-size: 10px; color: #8f8f8f; letter-spacing: 0.04em; margin-top: 2px; }
+.side-section { padding: 0 10px 6px; font-size: 11px; font-weight: 600; color: #8f8f8f; letter-spacing: 0.03em; }
+.tabs.side-nav { display: flex; flex-direction: column; gap: 2px; background: transparent; padding: 0; border-radius: 0; }
+.tab.side-tab {
+  display: flex; align-items: center; gap: 11px;
+  width: 100%; height: 40px; padding: 0 11px;
+  border: 0; border-radius: 10px;
+  background: transparent; color: #0d0d0d;
+  font-family: inherit; font-size: 13.5px; font-weight: 500; text-align: left;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.tab.side-tab svg { flex: none; color: #5d5d5d; }
+.tab.side-tab:hover { background: #ececec; color: #0d0d0d; }
+.tab.side-tab.active { background: #ececec; color: #0d0d0d; font-weight: 600; box-shadow: none; }
+.tab.side-tab.active svg { color: #0d0d0d; }
+.side-spacer { flex: 1; min-height: 12px; }
+.side-footer { border-top: 1px solid #ececec; margin-top: 10px; padding-top: 11px; }
+.side-footer .side-section { padding-bottom: 5px; }
+.user-chip { display: flex; align-items: center; gap: 9px; padding: 7px 8px; border-radius: 10px; background: transparent; border: 0; margin: 0; min-width: 0; }
+.user-chip:hover { background: #ececec; }
+.user-ava { width: 31px; height: 31px; flex: none; border-radius: 50%; display: grid; place-items: center; background: #10a37f; color: #fff; font-size: 12px; font-weight: 700; }
+.user-meta { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
+.user-meta b { font-size: 12.5px; color: #0d0d0d; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user-meta small { font-size: 10.5px; color: #737373; }
+.side-utils { display: flex; gap: 3px; margin-top: 4px; flex-wrap: wrap; }
+.ghost {
+  border: 0; background: transparent; color: #5d5d5d;
+  font-family: inherit; font-size: 12px; cursor: pointer; padding: 6px 8px; border-radius: 8px;
+  white-space: nowrap;
+}
+.ghost:hover { background: #ececec; color: #0d0d0d; }
+.ghost:disabled { opacity: 0.5; cursor: not-allowed; }
+.side-util { flex: 1; min-width: 58px; padding: 6px 4px; text-align: center; font-size: 11.5px; }
+.side-util.cancel-account-btn { color: #b45309; }
+.side-util.cancel-account-btn:hover { color: #92400e; background: #fef3c7; }
+
+.main-col { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; background: #fff; }
+
+/* 内容区顶栏：仅当前页面标题与在线状态，不再拥挤 */
 .topbar {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 12px 18px;
-  background: #fff;
-  border-bottom: 1px solid #e6e8eb;
+  gap: 14px;
+  min-height: 58px;
+  padding: 8px 26px;
+  box-sizing: border-box;
+  background: rgba(255, 255, 255, 0.94);
+  border-bottom: 1px solid #ececec;
 }
-.topbar-right { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px; }
-.user-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px 2px 2px; border-radius: 999px; background: #f4f7fb; border: 1px solid #e4ebf4; margin: 0 2px; }
-.user-ava { width: 27px; height: 27px; border-radius: 50%; display: grid; place-items: center; background: linear-gradient(135deg, #3b82f6, #6366f1); color: #fff; font-size: 12px; font-weight: 700; }
-.user-meta { display: flex; flex-direction: column; line-height: 1.18; }
-.user-meta b { font-size: 11.5px; color: #1e293b; max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.user-meta small { font-size: 10px; color: #64748b; }
+.topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.sidebar-toggle { display: none; flex: none; width: 36px; height: 36px; border: 0; border-radius: 9px; background: transparent; color: #0d0d0d; cursor: pointer; place-items: center; }
+.sidebar-toggle:hover { background: #f1f1f1; }
+.page-heading { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
+.page-kicker { font-size: 10.5px; color: #8f8f8f; letter-spacing: 0.03em; margin-bottom: 2px; white-space: nowrap; }
+.page-title { margin: 0; font-size: 16px; font-weight: 650; color: #0d0d0d; letter-spacing: 0.01em; white-space: nowrap; }
+.topbar-right { display: flex; align-items: center; gap: 8px; flex: none; }
+.status { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: #f7f7f8; font-size: 11.5px; color: #8f8f8f; white-space: nowrap; }
+.status .dot { width: 7px; height: 7px; border-radius: 50%; background: #c4c9d1; }
+.status.on { color: #047857; background: #ecfdf5; }
+.status.on .dot { background: #10a37f; box-shadow: 0 0 0 3px rgba(16, 163, 127, 0.13); }
+.status.off { color: #b91c1c; background: #fef2f2; }
+.status.off .dot { background: #dc2626; }
+.topbar-clear { font-size: 12px; color: #5d5d5d; }
 
 .pwd-overlay { position: fixed; inset: 0; z-index: 160; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(15, 23, 42, 0.45); }
 .pwd-modal { width: 390px; max-width: 100%; background: #fff; border-radius: 16px; padding: 20px 22px; box-shadow: 0 24px 60px rgba(15, 23, 42, 0.28); }
@@ -418,124 +547,78 @@ body {
 .pwd-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 15px; }
 .pwd-save { height: 34px; border: 0; border-radius: 9px; padding: 0 14px; background: #2563eb; color: #fff; font-family: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; }
 .pwd-save:disabled { opacity: 0.55; cursor: wait; }
-.brand { display: flex; align-items: center; gap: 10px; }
-.logo {
-  width: 32px; height: 32px;
-  display: grid; place-items: center;
-  background: linear-gradient(135deg, #3b82f6, #2563eb);
-  color: #fff; font-weight: 700; font-size: 14px;
-  border-radius: 9px;
-}
-.title { font-weight: 600; font-size: 16px; }
-.status {
-  display: flex; align-items: center; gap: 5px;
-  font-size: 12px; color: #9aa1ab;
-}
-.status .dot { width: 8px; height: 8px; border-radius: 50%; background: #c4c9d1; }
-.status.on { color: #16a34a; }
-.status.on .dot { background: #16a34a; box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.15); }
-.status.off { color: #dc2626; }
-.status.off .dot { background: #dc2626; }
-.ghost {
-  border: 0; background: transparent; color: #7a828d;
-  font-size: 13px; cursor: pointer; padding: 6px 10px; border-radius: 8px;
-}
-.ghost:hover { background: #f0f2f5; color: #333; }
-.ghost-spacer { width: 44px; }
-.tabs {
-  display: flex;
-  gap: 4px;
-  background: #f1f3f6;
-  padding: 3px;
-  border-radius: 10px;
-}
-.tab {
-  border: 0;
-  background: transparent;
-  padding: 6px 16px;
-  border-radius: 8px;
-  font-size: 13px;
-  color: #5b6472;
-  cursor: pointer;
-  font-family: inherit;
-  transition: background 0.15s, color 0.15s;
-}
-.tab:hover { color: #333; }
-.tab.active {
-  background: #fff;
-  color: #2563eb;
-  font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-}
-
 /* 聊天区 */
 .chat {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 20px 16px;
+  padding: 26px max(22px, calc((100% - 1180px) / 2));
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 18px;
+  background: #fff;
 }
 .sys {
   align-self: center;
   max-width: 80%;
   text-align: center;
   font-size: 12px;
-  color: #9aa1ab;
-  background: #eef0f3;
-  padding: 5px 12px;
-  border-radius: 12px;
+  color: #737373;
+  background: #f4f4f4;
+  padding: 5px 13px;
+  border-radius: 11px;
 }
-.row { display: flex; gap: 10px; align-items: flex-end; }
+.row { display: flex; gap: 11px; align-items: flex-end; width: 100%; }
 .row.me { justify-content: flex-end; }
 .row.ai { justify-content: flex-start; }
 
 .avatar {
   flex: none;
-  width: 34px; height: 34px;
+  width: 30px; height: 30px;
   display: grid; place-items: center;
-  border-radius: 10px;
-  font-size: 13px; font-weight: 600; color: #fff;
+  border-radius: 50%;
+  font-size: 11.5px; font-weight: 600; color: #fff;
 }
-.user-av { background: #22c55e; }
-.ai-av { background: linear-gradient(135deg, #3b82f6, #2563eb); }
+.user-av { background: #10a37f; }
+.ai-av { background: #0d0d0d; }
 
 .bubble {
-  max-width: 76%;
-  padding: 10px 14px;
-  border-radius: 16px;
-  line-height: 1.65;
+  max-width: 78%;
+  padding: 11px 16px;
+  border-radius: 20px;
+  line-height: 1.72;
   font-size: 14px;
   word-break: break-word;
 }
 .bubble.user {
-  background: linear-gradient(135deg, #3b82f6, #2563eb);
-  color: #fff;
-  border-bottom-right-radius: 4px;
+  background: #f4f4f4;
+  color: #0d0d0d;
+  border: 1px solid #ececec;
+  border-bottom-right-radius: 6px;
 }
 .bubble.ai {
   background: #fff;
-  border: 1px solid #eceef1;
-  border-bottom-left-radius: 4px;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+  color: #0d0d0d;
+  border: 1px solid #ececec;
+  border-bottom-left-radius: 6px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.025);
 }
 .bubble .text { white-space: pre-wrap; }
 
 .sources {
   margin-top: 8px;
   padding-top: 8px;
-  border-top: 1px dashed #e6e8eb;
+  border-top: 1px dashed #e6e6e6;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
   align-items: center;
 }
-.src-label { font-size: 11px; color: #b0b6be; }
+.src-label { font-size: 11px; color: #9a9a9a; }
 .src-chip {
   font-size: 11px;
-  color: #4b6bfb;
-  background: #eef2ff;
+  color: #1d4ed8;
+  background: #eff6ff;
   padding: 2px 8px;
   border-radius: 8px;
 }
@@ -544,7 +627,7 @@ body {
 .typing { display: flex; gap: 4px; padding: 14px 16px; }
 .typing .dot {
   width: 7px; height: 7px; border-radius: 50%;
-  background: #b6bcc5;
+  background: #b5b5b5;
   animation: blink 1.2s infinite ease-in-out;
 }
 .typing .dot:nth-child(2) { animation-delay: 0.2s; }
@@ -555,42 +638,91 @@ body {
 .inputbar {
   display: flex;
   align-items: flex-end;
-  gap: 10px;
-  padding: 12px 16px;
+  gap: 8px;
+  width: 100%;
+  max-width: 1180px;
+  margin: 0 auto;
+  box-sizing: border-box;
+  padding: 10px 22px 18px;
   background: #fff;
-  border-top: 1px solid #e6e8eb;
+  border-top: 0;
 }
 .icon-btn {
   flex: none;
-  width: 40px; height: 40px;
+  width: 42px; height: 44px;
   display: grid; place-items: center;
-  border: 1px solid #e2e5ea; background: #fff; color: #5b6472;
-  border-radius: 12px; cursor: pointer;
+  border: 1px solid #e5e5e5; background: #fff; color: #5d5d5d;
+  border-radius: 22px; cursor: pointer;
 }
-.icon-btn:hover { background: #f0f2f5; }
+.icon-btn:hover { background: #f4f4f4; }
 .icon-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .input-area {
   flex: 1;
-  border: 1px solid #e2e5ea;
-  border-radius: 12px;
-  padding: 8px 12px;
-  background: #fafbfc;
+  min-width: 0;
+  border: 1px solid #e5e5e5;
+  border-radius: 24px;
+  padding: 10px 16px;
+  background: #fff;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.035);
+  transition: border-color 0.15s, box-shadow 0.15s;
 }
+.input-area:focus-within { border-color: #cfcfcf; box-shadow: 0 3px 16px rgba(0, 0, 0, 0.06); }
 .input-area textarea {
   width: 100%;
   border: 0; outline: none; resize: none;
   background: transparent;
+  color: #0d0d0d;
   font: inherit; font-size: 14px;
-  line-height: 1.5;
+  line-height: 1.6;
   max-height: 120px;
 }
 .send-btn {
   flex: none;
-  width: 40px; height: 40px;
+  width: 42px; height: 42px;
   display: grid; place-items: center;
-  border: 0; border-radius: 12px;
-  background: linear-gradient(135deg, #3b82f6, #2563eb);
+  border: 0; border-radius: 50%;
+  background: #0d0d0d;
   color: #fff; cursor: pointer;
+  transition: background 0.15s;
 }
+.send-btn:hover:not(:disabled) { background: #333; }
 .send-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* 移动端：侧栏收进抽屉，内容区全宽 */
+@media (max-width: 900px) {
+  .sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    height: 100%;
+    transform: translateX(-105%);
+    transition: transform 0.22s ease;
+    box-shadow: none;
+  }
+  .app.sidebar-open .sidebar {
+    transform: translateX(0);
+    box-shadow: 14px 0 40px rgba(0, 0, 0, 0.16);
+  }
+  .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    background: rgba(13, 13, 13, 0.32);
+  }
+  .sidebar-toggle { display: grid; }
+  .main-col { width: 100%; }
+  .topbar { padding: 8px 14px; min-height: 54px; }
+  .page-kicker { display: none; }
+  .page-title { font-size: 15px; }
+  .chat { padding: 18px 14px; gap: 14px; }
+  .bubble { max-width: 84%; }
+  .inputbar { padding: 8px 12px 12px; gap: 7px; }
+}
+@media (max-width: 520px) {
+  .topbar-right .status { font-size: 0; gap: 0; padding: 6px 8px; }
+  .topbar-clear { padding: 6px; font-size: 11.5px; }
+  .bubble { max-width: 88%; }
+}
 </style>
