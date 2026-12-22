@@ -60,7 +60,13 @@ class GraphStore:
                 "CREATE TABLE IF NOT EXISTS directories ("
                 "id TEXT PRIMARY KEY,"
                 "name TEXT NOT NULL,"
-                "created_at TEXT NOT NULL"
+                "created_at TEXT NOT NULL,"
+                "owner_id TEXT NOT NULL DEFAULT '',"
+                "share_status TEXT NOT NULL DEFAULT 'approved',"
+                "share_note TEXT NOT NULL DEFAULT '',"
+                "share_submitted_at TEXT NOT NULL DEFAULT '',"
+                "share_reviewed_at TEXT NOT NULL DEFAULT '',"
+                "share_reviewed_by TEXT NOT NULL DEFAULT ''"
                 ")"
             )
             conn.execute(
@@ -88,6 +94,18 @@ class GraphStore:
     def _migrate(self) -> None:
         """兼容旧版图谱：补列、建默认目录、把旧节点归入默认目录。"""
         with self._conn() as conn:
+            # 旧目录默认 owner_id='' + share_status='approved' → 自动归为“系统知识图谱”，所有用户可见
+            dcols = {r["name"] for r in conn.execute("PRAGMA table_info(directories)").fetchall()}
+            for col, ddl in (
+                ("owner_id", "TEXT NOT NULL DEFAULT ''"),
+                ("share_status", "TEXT NOT NULL DEFAULT 'approved'"),
+                ("share_note", "TEXT NOT NULL DEFAULT ''"),
+                ("share_submitted_at", "TEXT NOT NULL DEFAULT ''"),
+                ("share_reviewed_at", "TEXT NOT NULL DEFAULT ''"),
+                ("share_reviewed_by", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if col not in dcols:
+                    conn.execute(f"ALTER TABLE directories ADD COLUMN {col} {ddl}")
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)").fetchall()}
             if "directory_id" not in cols:
                 conn.execute("ALTER TABLE nodes ADD COLUMN directory_id TEXT NOT NULL DEFAULT ''")
@@ -106,25 +124,25 @@ class GraphStore:
             )
 
     # ------------------------------------------------------------------ 分类目录
+    _DIR_COLS = (
+        "d.id, d.name, d.created_at, d.owner_id, d.share_status, d.share_note, "
+        "d.share_submitted_at, d.share_reviewed_at, d.share_reviewed_by, "
+        "(SELECT COUNT(*) FROM nodes n WHERE n.directory_id = d.id) AS node_count, "
+        "(SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+        " WHERE s.directory_id = d.id) AS edge_count "
+    )
+
     @staticmethod
     def _dir_row(conn: sqlite3.Connection, dir_id: str) -> sqlite3.Row | None:
         return conn.execute(
-            "SELECT d.id, d.name, d.created_at, "
-            "(SELECT COUNT(*) FROM nodes n WHERE n.directory_id = d.id) AS node_count, "
-            "(SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
-            " WHERE s.directory_id = d.id) AS edge_count "
-            "FROM directories d WHERE d.id = ?",
+            f"SELECT {GraphStore._DIR_COLS} FROM directories d WHERE d.id = ?",
             (dir_id,),
         ).fetchone()
 
     def list_directories(self) -> list[dict]:
         with self._lock, self._conn() as conn:
             rows = conn.execute(
-                "SELECT d.id, d.name, d.created_at, "
-                "(SELECT COUNT(*) FROM nodes n WHERE n.directory_id = d.id) AS node_count, "
-                "(SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
-                " WHERE s.directory_id = d.id) AS edge_count "
-                "FROM directories d ORDER BY d.created_at, d.rowid"
+                f"SELECT {self._DIR_COLS} FROM directories d ORDER BY d.created_at, d.rowid"
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -142,20 +160,23 @@ class GraphStore:
     def _dir_exists(conn: sqlite3.Connection, dir_id: str) -> bool:
         return conn.execute("SELECT 1 FROM directories WHERE id = ?", (dir_id,)).fetchone() is not None
 
-    def create_directory(self, name: str) -> dict:
+    def create_directory(self, name: str, owner_id: str = "", share_status: str = "approved") -> dict:
         name = _clean_name(name)
         if not name:
             raise ValueError("目录名称不能为空")
         if len(name) > 24:
             raise ValueError("目录名称不能超过 24 个字符")
+        if share_status not in ("private", "pending", "approved", "rejected"):
+            raise ValueError("共享状态无效")
         with self._lock, self._conn() as conn:
-            for r in conn.execute("SELECT name FROM directories").fetchall():
+            # 系统目录在系统范围内唯一；每个用户的私有/共享目录在同用户名下唯一
+            for r in conn.execute("SELECT name, owner_id FROM directories WHERE owner_id = ?", (owner_id,)).fetchall():
                 if _norm(r["name"]) == _norm(name):
-                    raise ValueError(f"目录「{name}」已存在")
+                    raise ValueError(f"当前范围内已存在目录「{name}」")
             dir_id = "d_" + uuid.uuid4().hex[:8]
             conn.execute(
-                "INSERT INTO directories (id, name, created_at) VALUES (?,?,?)",
-                (dir_id, name, _now()),
+                "INSERT INTO directories (id, name, created_at, owner_id, share_status) VALUES (?,?,?,?,?)",
+                (dir_id, name, _now(), owner_id, share_status),
             )
             return dict(self._dir_row(conn, dir_id))
 
@@ -166,12 +187,46 @@ class GraphStore:
         if len(name) > 24:
             raise ValueError("目录名称不能超过 24 个字符")
         with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT owner_id FROM directories WHERE id = ?", (dir_id,)).fetchone()
+            if not row:
+                raise KeyError("分类目录不存在")
+            for r in conn.execute("SELECT id, name FROM directories WHERE owner_id = ?", (row["owner_id"],)).fetchall():
+                if r["id"] != dir_id and _norm(r["name"]) == _norm(name):
+                    raise ValueError(f"当前范围内已存在目录「{name}」")
+            conn.execute("UPDATE directories SET name = ? WHERE id = ?", (name, dir_id))
+            return dict(self._dir_row(conn, dir_id))
+
+    def set_directory_share(
+        self,
+        dir_id: str,
+        status: str,
+        note: str = "",
+        reviewed_by: str = "",
+    ) -> dict:
+        """设置目录共享状态：private/pending/approved/rejected。"""
+        if status not in ("private", "pending", "approved", "rejected"):
+            raise ValueError("共享状态无效")
+        with self._lock, self._conn() as conn:
             if not self._dir_exists(conn, dir_id):
                 raise KeyError("分类目录不存在")
-            for r in conn.execute("SELECT id, name FROM directories").fetchall():
-                if r["id"] != dir_id and _norm(r["name"]) == _norm(name):
-                    raise ValueError(f"目录「{name}」已存在")
-            conn.execute("UPDATE directories SET name = ? WHERE id = ?", (name, dir_id))
+            now = _now()
+            if status == "pending":
+                conn.execute(
+                    "UPDATE directories SET share_status='pending', share_note='', share_submitted_at=?, "
+                    "share_reviewed_at='', share_reviewed_by='' WHERE id=?",
+                    (now, dir_id),
+                )
+            elif status in ("approved", "rejected"):
+                conn.execute(
+                    "UPDATE directories SET share_status=?, share_note=?, share_reviewed_at=?, share_reviewed_by=? WHERE id=?",
+                    (status, (note or "").strip()[:300], now, reviewed_by, dir_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE directories SET share_status='private', share_note='', share_submitted_at='', "
+                    "share_reviewed_at='', share_reviewed_by='' WHERE id=?",
+                    (dir_id,),
+                )
             return dict(self._dir_row(conn, dir_id))
 
     def delete_directory(self, dir_id: str, cascade: bool = False) -> dict:
@@ -243,7 +298,21 @@ class GraphStore:
             row = self._node_row(conn, node_id)
             return dict(row) if row else None
 
-    def search_nodes(self, query: str, directory_id: str | None = None, limit: int = 100) -> list[dict]:
+    def get_edge(self, edge_id: str) -> dict | None:
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT id, source_id, target_id, relation, created_at FROM edges WHERE id = ?",
+                (edge_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def search_nodes(
+        self,
+        query: str,
+        directory_id: str | None = None,
+        limit: int = 100,
+        directory_ids: list[str] | None = None,
+    ) -> list[dict]:
         """知识点关键词搜索：多关键词为 AND 语义，匹配名称/描述/类型/目录名；按相关度排序。"""
         q = (query or "").strip()
         if not q:
@@ -260,6 +329,12 @@ class GraphStore:
             if directory_id is not None:
                 sql += "WHERE n.directory_id = ? "
                 params = (directory_id,)
+            elif directory_ids is not None:
+                if not directory_ids:
+                    return []
+                marks = ",".join("?" for _ in directory_ids)
+                sql += f"WHERE n.directory_id IN ({marks}) "
+                params = tuple(directory_ids)
             sql += "ORDER BY n.created_at, n.rowid"
             rows = conn.execute(sql, params).fetchall()
 

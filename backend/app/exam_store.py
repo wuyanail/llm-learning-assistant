@@ -44,6 +44,7 @@ class ExamStore:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS exams ("
                 "id TEXT PRIMARY KEY,"
+                "user_id TEXT NOT NULL DEFAULT '',"
                 "title TEXT NOT NULL,"
                 "scope TEXT NOT NULL,"
                 "scope_label TEXT NOT NULL DEFAULT '',"
@@ -75,6 +76,9 @@ class ExamStore:
                 "grading_mode TEXT"
                 ")"
             )
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(exams)").fetchall()}
+            if "user_id" not in cols:
+                conn.execute("ALTER TABLE exams ADD COLUMN user_id TEXT NOT NULL DEFAULT ''")
 
     @staticmethod
     def _row_to_exam(row: sqlite3.Row) -> dict:
@@ -103,12 +107,13 @@ class ExamStore:
         created_at = _now_iso()
         with self._lock, self._conn() as conn:
             conn.execute(
-                "INSERT INTO exams (id, title, scope, scope_label, directory_id, difficulty, duration_minutes, "
+                "INSERT INTO exams (id, user_id, title, scope, scope_label, directory_id, difficulty, duration_minutes, "
                 "choice_count, subjective_count, total_questions, total_score, choice_score, subjective_score, "
                 "mode, status, created_at, questions_json, answers_json) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     exam_id,
+                    paper.get("user_id") or "",
                     paper["title"],
                     paper.get("scope") or "global",
                     paper.get("scope_label") or "",
@@ -135,15 +140,24 @@ class ExamStore:
             row = conn.execute("SELECT * FROM exams WHERE id = ?", (exam_id,)).fetchone()
             return self._row_to_exam(row) if row else None
 
-    def list_exams(self, limit: int = 40) -> list[dict]:
+    def list_exams(self, limit: int = 40, user_id: str | None = None, include_legacy: bool = False) -> list[dict]:
         with self._lock, self._conn() as conn:
+            if user_id is None:
+                where_sql = ""
+                params: tuple = (limit,)
+            elif include_legacy:
+                where_sql = "WHERE (user_id = ? OR user_id = '') "
+                params = (user_id, limit)
+            else:
+                where_sql = "WHERE user_id = ? "
+                params = (user_id, limit)
             rows = conn.execute(
-                "SELECT id, title, scope, scope_label, directory_id, difficulty, duration_minutes, "
+                "SELECT id, user_id, title, scope, scope_label, directory_id, difficulty, duration_minutes, "
                 "choice_count, subjective_count, total_questions, total_score, choice_score, subjective_score, "
                 "mode, status, created_at, started_at, deadline_at, submitted_at, time_spent_seconds, "
                 "auto_submitted, score, max_score, percentage, grading_mode "
-                "FROM exams ORDER BY rowid DESC LIMIT ?",
-                (limit,),
+                f"FROM exams {where_sql} ORDER BY rowid DESC LIMIT ?",
+                params,
             ).fetchall()
         return [dict(r) | {"auto_submitted": bool(r["auto_submitted"])} for r in rows]
 

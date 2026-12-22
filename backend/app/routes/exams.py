@@ -5,9 +5,10 @@ import math
 import time
 from datetime import datetime
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from app.auth import current_user
 from app.config import get_settings
 from app.exam_grader import grade_exam
 from app.exam_generator import (
@@ -135,9 +136,27 @@ def _topic_from(node: dict, directory: dict, snapshot: dict) -> dict:
     }
 
 
-def _build_topics(req: GenerateExamRequest) -> tuple[list[dict], str, str | None]:
+def _accessible_dirs(user: dict) -> list[dict]:
+    """出题可使用的图谱：系统图谱 + 自己的图谱 + 已审核通过的共享图谱。"""
+    return [
+        d for d in get_graph_store().list_directories()
+        if (not d.get("owner_id")) or d.get("owner_id") == user.get("id") or d.get("share_status") == "approved"
+    ]
+
+
+def _get_owned_exam(store, exam_id: str, user: dict) -> dict:
+    exam = store.get_exam(exam_id)
+    if not exam:
+        raise HTTPException(status_code=404, detail="试卷不存在")
+    owner = exam.get("user_id") or ""
+    if owner != user.get("id") and not (owner == "" and user.get("role") == "admin"):
+        raise HTTPException(status_code=404, detail="试卷不存在")
+    return exam
+
+
+def _build_topics(req: GenerateExamRequest, user: dict) -> tuple[list[dict], str, str | None]:
     gs = get_graph_store()
-    dirs = gs.list_directories()
+    dirs = _accessible_dirs(user)
     dir_by_id = {d["id"]: d for d in dirs}
     scope = req.scope
 
@@ -152,9 +171,9 @@ def _build_topics(req: GenerateExamRequest) -> tuple[list[dict], str, str | None
                 continue
             seen.add(nid)
             node = gs.get_node(nid)
-            if not node:
+            if not node or node["directory_id"] not in dir_by_id:
                 continue
-            directory = dir_by_id.get(node["directory_id"]) or {"id": node["directory_id"], "name": "未知目录"}
+            directory = dir_by_id[node["directory_id"]]
             snapshot = gs.snapshot(node["directory_id"])
             topics.append(_topic_from(node, directory, snapshot))
         if not topics:
@@ -166,6 +185,8 @@ def _build_topics(req: GenerateExamRequest) -> tuple[list[dict], str, str | None
             raise HTTPException(status_code=400, detail="请选择用于出题的分类目录")
         directory = dir_by_id.get(req.directory_id)
         if not directory:
+            if gs.get_directory(req.directory_id):
+                raise HTTPException(status_code=403, detail="无权使用该私有图谱出题")
             raise HTTPException(status_code=404, detail="分类目录不存在")
         snapshot = gs.snapshot(directory["id"])
         if not snapshot["nodes"]:
@@ -188,10 +209,11 @@ def _build_topics(req: GenerateExamRequest) -> tuple[list[dict], str, str | None
 
 # ------------------------------------------------------------------ 配置与历史
 @router.get("/exams/options")
-def get_exam_options() -> dict:
-    """考试配置：时长→题量、难度、分值、目录与知识点列表。"""
+def get_exam_options(request: Request) -> dict:
+    """考试配置：时长→题量、难度、分值、当前用户可见的目录与知识点列表。"""
+    user = current_user(request)
     gs = get_graph_store()
-    dirs = gs.list_directories()
+    dirs = _accessible_dirs(user)
     knowledge_points = []
     for d in dirs:
         snapshot = gs.snapshot(d["id"])
@@ -218,13 +240,15 @@ def get_exam_options() -> dict:
 
 
 @router.get("/exams")
-def list_exams() -> dict:
-    return {"exams": get_exam_store().list_exams()}
+def list_exams(request: Request) -> dict:
+    user = current_user(request)
+    return {"exams": get_exam_store().list_exams(user_id=user["id"], include_legacy=(user.get("role") == "admin"))}
 
 
 # ------------------------------------------------------------------ 生成试卷
 @router.post("/exams")
-def generate_exam(req: GenerateExamRequest) -> dict:
+def generate_exam(req: GenerateExamRequest, request: Request) -> dict:
+    user = current_user(request)
     conf = duration_config(req.duration_minutes)
     if not conf:
         raise HTTPException(status_code=400, detail="不支持的考试时长（仅支持 30 / 60 / 120 / 180 分钟）")
@@ -265,7 +289,7 @@ def generate_exam(req: GenerateExamRequest) -> dict:
             raise HTTPException(status_code=400, detail=str(e)) from e
         directory_id = None
     else:
-        topics, scope_label, directory_id = _build_topics(req)
+        topics, scope_label, directory_id = _build_topics(req, user)
         try:
             generated = generate_exam_questions(topics, req.difficulty, req.duration_minutes, get_settings())
         except ValueError as e:
@@ -273,6 +297,7 @@ def generate_exam(req: GenerateExamRequest) -> dict:
 
     title = f"{scope_label} · {difficulty_label} · {conf['label']}模拟卷"
     paper = {
+        "user_id": user["id"],
         "title": title,
         "scope": req.scope,
         "scope_label": scope_label,
@@ -294,19 +319,17 @@ def generate_exam(req: GenerateExamRequest) -> dict:
 
 # ------------------------------------------------------------------ 查询 / 开始 / 保存 / 提交 / 删除
 @router.get("/exams/{exam_id}")
-def get_exam(exam_id: str) -> dict:
-    exam = get_exam_store().get_exam(exam_id)
-    if not exam:
-        raise HTTPException(status_code=404, detail="试卷不存在")
+def get_exam(exam_id: str, request: Request) -> dict:
+    user = current_user(request)
+    exam = _get_owned_exam(get_exam_store(), exam_id, user)
     return _present_exam(exam)
 
 
 @router.post("/exams/{exam_id}/start")
-def start_exam(exam_id: str) -> dict:
+def start_exam(exam_id: str, request: Request) -> dict:
+    user = current_user(request)
     store = get_exam_store()
-    exam = store.get_exam(exam_id)
-    if not exam:
-        raise HTTPException(status_code=404, detail="试卷不存在")
+    exam = _get_owned_exam(store, exam_id, user)
     if exam["status"] == "ready":
         now = time.time()
         deadline_ts = now + exam["duration_minutes"] * 60
@@ -315,11 +338,10 @@ def start_exam(exam_id: str) -> dict:
 
 
 @router.put("/exams/{exam_id}/answers")
-def save_exam_answers(exam_id: str, req: AnswersRequest) -> dict:
+def save_exam_answers(exam_id: str, req: AnswersRequest, request: Request) -> dict:
+    user = current_user(request)
     store = get_exam_store()
-    exam = store.get_exam(exam_id)
-    if not exam:
-        raise HTTPException(status_code=404, detail="试卷不存在")
+    exam = _get_owned_exam(store, exam_id, user)
     if exam["status"] == "submitted":
         raise HTTPException(status_code=400, detail="试卷已提交，不能再修改答案")
     if exam["status"] == "ready":
@@ -331,11 +353,10 @@ def save_exam_answers(exam_id: str, req: AnswersRequest) -> dict:
 
 
 @router.post("/exams/{exam_id}/submit")
-def submit_exam(exam_id: str, req: SubmitExamRequest | None = None) -> dict:
+def submit_exam(exam_id: str, request: Request, req: SubmitExamRequest | None = None) -> dict:
+    user = current_user(request)
     store = get_exam_store()
-    exam = store.get_exam(exam_id)
-    if not exam:
-        raise HTTPException(status_code=404, detail="试卷不存在")
+    exam = _get_owned_exam(store, exam_id, user)
     if exam["status"] == "submitted":
         return _present_exam(exam)
     if exam["status"] == "ready":
@@ -374,7 +395,10 @@ def submit_exam(exam_id: str, req: SubmitExamRequest | None = None) -> dict:
 
 
 @router.delete("/exams/{exam_id}")
-def delete_exam(exam_id: str) -> dict:
-    if not get_exam_store().delete_exam(exam_id):
+def delete_exam(exam_id: str, request: Request) -> dict:
+    user = current_user(request)
+    store = get_exam_store()
+    _get_owned_exam(store, exam_id, user)
+    if not store.delete_exam(exam_id):
         raise HTTPException(status_code=404, detail="试卷不存在")
     return {"deleted_exam": exam_id}

@@ -3,8 +3,11 @@ import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } 
 import {
   getQuestionBankStats, listQuestionBank, importQuestionBank, deleteQuestionBankSource,
   createQuestionBankQuestion, updateQuestionBankQuestion, uploadQuestionBankImage, deleteQuestionBankImage,
+  getQuestionBankQuestion, submitQuestionBankQuestion, getMyQuestionBankSubmissions,
 } from '../api'
 
+const props = defineProps({ user: { type: Object, default: null } })
+const isAdmin = computed(() => props.user?.role === 'admin')
 const LETTERS = ['A', 'B', 'C', 'D']
 const PART_OPTIONS = [
   { code: 'ds', name: '数据结构' },
@@ -77,6 +80,17 @@ const uploadingImages = ref(false)
 const imageError = ref('')
 const imageInput = ref(null)
 const previewImage = ref(null)
+
+// 普通用户：答案折叠展开（点击时再读取详情接口）
+const answerLoading = reactive({})
+
+// 普通用户：题目提交申请
+const submitModal = ref(null) // { part_code, chapter_key, chapter_title, stem, options[4], answer, explanation }
+const submitSaving = ref(false)
+const submitError = ref('')
+const mySubsModal = ref(false)
+const mySubs = ref([])
+const mySubsLoading = ref(false)
 
 const chapterOptions = computed(() =>
   (stats.value.chapters || []).filter((c) => !filters.part || c.part_code === filters.part),
@@ -285,6 +299,90 @@ function goToCustomPage() {
 
 function toggleExpanded(id) {
   expanded[id] = !expanded[id]
+}
+
+// 普通用户点击“查看答案与解析”：再向详情接口读取（列表接口不返回答案）
+async function toggleAnswer(q) {
+  if (isAdmin.value || !q.answer_hidden) {
+    toggleExpanded(q.id)
+    return
+  }
+  if (expanded[q.id]) {
+    expanded[q.id] = false
+    return
+  }
+  if (answerLoading[q.id]) return
+  answerLoading[q.id] = true
+  try {
+    const r = await getQuestionBankQuestion(q.id)
+    const detail = r.data.question
+    const idx = questions.value.findIndex((x) => x.id === q.id)
+    if (idx >= 0) questions.value[idx] = { ...questions.value[idx], ...detail, answer_hidden: false }
+    expanded[q.id] = true
+  } catch (e) {
+    showToast('获取答案与解析失败：' + errMsg(e), 'err')
+  } finally {
+    delete answerLoading[q.id]
+  }
+}
+
+// 普通用户：申请提交题目 / 查看我的提交
+function openSubmitQuestion() {
+  submitError.value = ''
+  const ch = chapterOptions.value.find((c) => c.chapter_uid === filters.chapter)
+  submitModal.value = {
+    part_code: filters.part || 'ds',
+    chapter_key: ch?.chapter_key || '',
+    chapter_title: ch?.chapter_title || '',
+    stem: '', options: ['', '', '', ''], answer: 'A', explanation: '',
+  }
+}
+
+function closeSubmitModal() {
+  if (submitSaving.value) return
+  submitModal.value = null
+  submitError.value = ''
+}
+
+async function saveSubmission() {
+  const m = submitModal.value
+  if (!m || submitSaving.value) return
+  submitError.value = ''
+  submitSaving.value = true
+  try {
+    await submitQuestionBankQuestion({
+      part_code: m.part_code, chapter_key: m.chapter_key || '1', chapter_title: m.chapter_title || '',
+      stem: m.stem, options: m.options, answer: m.answer, explanation: m.explanation,
+    })
+    submitModal.value = null
+    showToast('题目已提交，等待管理员审核')
+    await loadMySubmissions()
+    mySubsModal.value = true
+  } catch (e) {
+    submitError.value = '提交失败：' + errMsg(e)
+  } finally {
+    submitSaving.value = false
+  }
+}
+
+async function loadMySubmissions() {
+  mySubsLoading.value = true
+  try {
+    mySubs.value = (await getMyQuestionBankSubmissions()).data.submissions || []
+  } catch (e) {
+    showToast('加载我的提交失败：' + errMsg(e), 'err')
+  } finally {
+    mySubsLoading.value = false
+  }
+}
+
+function openMySubmissions() {
+  mySubsModal.value = true
+  loadMySubmissions()
+}
+
+function subStatusLabel(s) {
+  return { pending: '待管理员审核', approved: '已通过并入库', rejected: '已驳回' }[s] || s
 }
 
 function answerHas(q, letter) {
@@ -533,7 +631,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="top-grid">
+      <div v-if="isAdmin" class="top-grid">
         <!-- 上传 -->
         <section class="upload-card">
           <div class="card-head">
@@ -624,8 +722,21 @@ onBeforeUnmount(() => {
         </section>
       </div>
 
+      <!-- 普通用户：没有上传/编辑题库权限，仅可申请提交题目 -->
+      <section v-if="!isAdmin" class="user-submit-banner">
+        <div class="usb-icon">✎</div>
+        <div class="usb-text">
+          <h3>题库由管理员维护，所有用户共享</h3>
+          <p>你可以浏览题库、展开查看答案与解析，或用题库组卷。发现好题可以申请提交，管理员审核通过后会进入公共题库。</p>
+        </div>
+        <div class="usb-actions">
+          <button class="btn primary small" @click="openSubmitQuestion">＋ 提交题目</button>
+          <button class="btn small" @click="openMySubmissions">我的提交记录</button>
+        </div>
+      </section>
+
       <!-- 导入报告 -->
-      <section v-if="lastReport" class="report-card" :class="{ duplicate: lastDuplicate }">
+      <section v-if="isAdmin && lastReport" class="report-card" :class="{ duplicate: lastDuplicate }">
         <div class="report-head">
           <strong>{{ lastDuplicate ? '已存在相同试卷' : '识别整理完成' }}</strong>
           <span>{{ lastMessage }}</span>
@@ -661,7 +772,8 @@ onBeforeUnmount(() => {
             <p>共找到 <b>{{ total }}</b> 题<span v-if="stats.needs_review > 0"> · 题库中 {{ stats.needs_review }} 题需人工核对</span></p>
           </div>
           <div class="browser-head-right">
-            <button class="btn small primary new-q-btn" @click="openCreateQuestion">＋ 新增题目</button>
+            <button v-if="isAdmin" class="btn small primary new-q-btn" @click="openCreateQuestion">＋ 新增题目</button>
+            <button v-else class="btn small primary new-q-btn" @click="openSubmitQuestion">＋ 提交题目</button>
             <div class="part-tabs">
               <button class="part-tab" :class="{ active: filters.part === '' }" @click="changePart('')">全部 <b>{{ stats.total_questions }}</b></button>
               <button
@@ -729,12 +841,21 @@ onBeforeUnmount(() => {
               未能从 PDF 中提取选项内容（可能为图片或特殊版式）。可重新上传并启用「异常题允许 AI 批量整理」，或点击「编辑 / 图片」人工补充。
             </div>
             <div class="q-answer-bar">
-              <span class="q-answer">答案：<b>{{ q.answer || '未识别' }}</b></span>
-              <span v-if="q.needs_review" class="q-review-note">建议对照原 PDF 核对</span>
+              <template v-if="!isAdmin && q.answer_hidden">
+                <span class="q-answer hidden-answer">🔒 答案与解析已隐藏</span>
+              </template>
+              <template v-else>
+                <span class="q-answer">答案：<b>{{ q.answer || '未识别' }}</b></span>
+                <span v-if="q.needs_review" class="q-review-note">建议对照原 PDF 核对</span>
+              </template>
               <span class="q-spacer"></span>
-              <button class="q-act" @click="openEditQuestion(q)">✎ 编辑</button>
-              <button class="q-act img" @click="openImageModal(q)">图片管理{{ imageCount(q) ? '（' + imageCount(q) + '）' : '' }}</button>
-              <button class="q-toggle" @click="toggleExpanded(q.id)">{{ expanded[q.id] ? '收起解析 ▲' : '查看解析 ▼' }}</button>
+              <template v-if="isAdmin">
+                <button class="q-act" @click="openEditQuestion(q)">✎ 编辑</button>
+                <button class="q-act img" @click="openImageModal(q)">图片管理{{ imageCount(q) ? '（' + imageCount(q) + '）' : '' }}</button>
+              </template>
+              <button class="q-toggle" :disabled="answerLoading[q.id]" @click="toggleAnswer(q)">
+                {{ answerLoading[q.id] ? '正在获取答案…' : expanded[q.id] ? '收起解析 ▲' : (!isAdmin && q.answer_hidden ? '查看答案与解析 ▼' : '查看解析 ▼') }}
+              </button>
             </div>
             <div v-if="expanded[q.id]" class="q-explanation">
               <div class="q-exp-title">解析</div>
@@ -910,6 +1031,91 @@ onBeforeUnmount(() => {
         </div>
         <div class="modal-actions">
           <button class="btn" :disabled="uploadingImages" @click="closeImageModal">完成</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 普通用户：申请提交题目 -->
+    <div v-if="submitModal" class="qb-overlay" @click.self="closeSubmitModal">
+      <div class="qb-modal q-edit-modal">
+        <h3>申请提交题目</h3>
+        <p class="edit-modal-sub">提交后进入管理员审核队列；审核通过后题目会进入公共题库，所有用户都可以查看（答案默认隐藏在「查看答案与解析」中）。普通用户不能直接新增/修改题库题目。</p>
+        <div class="edit-grid three">
+          <div class="edit-field">
+            <label>科目分类</label>
+            <select v-model="submitModal.part_code" class="qb-select">
+              <option v-for="p in PART_OPTIONS" :key="p.code" :value="p.code">{{ p.name }}</option>
+            </select>
+          </div>
+          <div class="edit-field">
+            <label>章节编号（如 7）</label>
+            <input v-model="submitModal.chapter_key" class="qb-input" type="text" maxlength="16" placeholder="如 7" />
+          </div>
+          <div class="edit-field">
+            <label>章节名称</label>
+            <input v-model="submitModal.chapter_title" class="qb-input" type="text" maxlength="60" placeholder="如 查找" />
+          </div>
+        </div>
+        <div class="edit-field">
+          <label>题干</label>
+          <textarea v-model="submitModal.stem" class="edit-textarea" rows="3" placeholder="请输入完整题干…"></textarea>
+        </div>
+        <div class="edit-options">
+          <div v-for="(letter, oi) in LETTERS" :key="letter" class="edit-option-row">
+            <span class="edit-opt-key">{{ letter }}</span>
+            <textarea v-model="submitModal.options[oi]" class="edit-textarea option" rows="2" :placeholder="`选项 ${letter} 内容`"></textarea>
+          </div>
+        </div>
+        <div class="edit-grid two">
+          <div class="edit-field">
+            <label>正确答案</label>
+            <select v-model="submitModal.answer" class="qb-select">
+              <option v-for="letter in LETTERS" :key="letter" :value="letter">{{ letter }}</option>
+            </select>
+          </div>
+        </div>
+        <div class="edit-field">
+          <label>答案解析 <small>便于管理员审核，通过后所有用户可展开查看</small></label>
+          <textarea v-model="submitModal.explanation" class="edit-textarea" rows="4" placeholder="请输入详细解析…"></textarea>
+        </div>
+        <div v-if="submitError" class="edit-error">{{ submitError }}</div>
+        <div class="modal-actions">
+          <button class="btn" :disabled="submitSaving" @click="closeSubmitModal">取消</button>
+          <button class="btn primary" :disabled="submitSaving" @click="saveSubmission">{{ submitSaving ? '正在提交…' : '提交给管理员审核' }}</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 普通用户：我的提交记录 -->
+    <div v-if="mySubsModal" class="qb-overlay" @click.self="mySubsModal = false">
+      <div class="qb-modal q-mysubs-modal">
+        <div class="image-modal-head">
+          <div>
+            <h3>我的题目提交</h3>
+            <p class="image-modal-sub">管理员审核通过后题目会进入公共题库；被驳回可按备注修改后重新提交。</p>
+          </div>
+          <button class="modal-x" @click="mySubsModal = false">✕</button>
+        </div>
+        <div v-if="mySubsLoading" class="image-empty">正在加载提交记录…</div>
+        <div v-else-if="!mySubs.length" class="image-empty">还没有提交过题目。可以从题库页点击「＋ 提交题目」申请。</div>
+        <div v-else class="mysub-list">
+          <article v-for="s in mySubs" :key="s.id" class="mysub-card">
+            <div class="mysub-head">
+              <span class="mysub-status" :class="'st-' + s.status">{{ subStatusLabel(s.status) }}</span>
+              <strong>{{ s.part_name }} · 第 {{ s.chapter_key }} 章 {{ s.chapter_title || '未填写章节名' }}</strong>
+              <span class="mysub-time">{{ s.submitted_at }}</span>
+            </div>
+            <div class="mysub-stem">{{ s.stem }}</div>
+            <div class="mysub-options">
+              <span v-for="(o, oi) in s.options" :key="oi" :class="{ correct: LETTERS[oi] === s.answer }">{{ LETTERS[oi] }}. {{ o }}</span>
+            </div>
+            <div class="mysub-ans">正确答案：<b>{{ s.answer }}</b> · 解析：{{ s.explanation }}</div>
+            <div v-if="s.review_note" class="mysub-note">审核备注：{{ s.review_note }}（{{ s.reviewed_by }} · {{ s.reviewed_at }}）</div>
+            <div v-else-if="s.status === 'pending'" class="mysub-note pending">等待管理员审核中…</div>
+          </article>
+        </div>
+        <div class="modal-actions">
+          <button class="btn" @click="mySubsModal = false">关闭</button>
         </div>
       </div>
     </div>
@@ -1153,6 +1359,8 @@ onBeforeUnmount(() => {
 .q-options-missing { padding: 8px 10px; font-size: 12px; color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; line-height: 1.65; }
 .q-answer-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; padding-top: 8px; border-top: 1px dashed #eef2f6; }
 .q-answer { font-size: 12.5px; color: #64748b; }
+.q-answer.hidden-answer { color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 7px; padding: 2px 8px; font-weight: 600; }
+.q-toggle:disabled { opacity: 0.55; cursor: wait; }
 .q-answer b { color: #047857; font-size: 14px; letter-spacing: 0.02em; }
 .q-review-note { font-size: 11px; color: #b45309; }
 .q-toggle { border: 1px solid #dbeafe; background: #eff6ff; color: #1d4ed8; border-radius: 7px; padding: 3px 10px; font-size: 12px; cursor: pointer; font-family: inherit; }
@@ -1212,6 +1420,36 @@ onBeforeUnmount(() => {
 .qb-modal p { margin: 0; font-size: 12.5px; color: #64748b; line-height: 1.8; }
 .qb-modal p b { color: #1e293b; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+
+/* 普通用户提交题目入口 */
+.user-submit-banner {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 16px; padding: 16px 18px;
+  background: linear-gradient(120deg, #eff6ff, #f0fdfa); border: 1px solid #bfdbfe; border-radius: 15px;
+}
+.usb-icon { flex: none; width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; background: #2563eb; color: #fff; font-size: 19px; box-shadow: 0 6px 14px rgba(37, 99, 235, 0.25); }
+.usb-text { flex: 1; min-width: 240px; }
+.usb-text h3 { margin: 0 0 4px; font-size: 14.5px; color: #1e3a8a; }
+.usb-text p { margin: 0; font-size: 12px; color: #475569; line-height: 1.7; }
+.usb-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.usb-actions .btn.small { height: 32px; padding: 0 12px; font-size: 12px; border-radius: 8px; }
+
+/* 我的提交记录 */
+.q-mysubs-modal { width: 720px; max-height: 90%; overflow-y: auto; }
+.mysub-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+.mysub-card { border: 1px solid #e6eaf1; border-radius: 11px; padding: 11px 12px; background: #fbfcfe; }
+.mysub-head { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-bottom: 6px; font-size: 12.5px; color: #1e293b; }
+.mysub-time { margin-left: auto; font-size: 11px; color: #94a3b8; }
+.mysub-status { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
+.mysub-status.st-pending { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
+.mysub-status.st-approved { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+.mysub-status.st-rejected { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
+.mysub-stem { font-size: 12.5px; font-weight: 600; color: #1e293b; line-height: 1.7; white-space: pre-wrap; }
+.mysub-options { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 5px 0; font-size: 12px; color: #64748b; }
+.mysub-options span.correct { color: #15803d; font-weight: 600; }
+.mysub-ans { font-size: 12px; color: #64748b; line-height: 1.7; white-space: pre-wrap; }
+.mysub-ans b { color: #047857; }
+.mysub-note { margin-top: 6px; padding: 6px 8px; border-radius: 7px; background: #fffbeb; color: #92400e; font-size: 11.5px; line-height: 1.6; }
+.mysub-note.pending { background: #f1f5f9; color: #64748b; }
 
 /* 新增/编辑题目弹窗 */
 .q-edit-modal { width: 700px; max-height: 92%; overflow-y: auto; }

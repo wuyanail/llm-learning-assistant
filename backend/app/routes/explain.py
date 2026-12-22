@@ -4,9 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from app.auth import current_user
 from app.config import get_settings
 from app.explain_store import get_explain_store
 from app.explainer import EXPLAIN_CHAR_LIMIT, EXPLAIN_SKILL_PROMPT, generate_explanation
@@ -19,13 +20,19 @@ class ExplainRequest(BaseModel):
     regenerate: bool = False
 
 
-def _node_context(node_id: str) -> tuple[dict, str]:
+def _node_context(node_id: str, user: dict | None = None) -> tuple[dict, str]:
     """收集知识点自身、所属目录及当前目录内的关联关系，并计算内容签名。"""
     gs = get_graph_store()
     node = gs.get_node(node_id)
     if not node:
         raise HTTPException(status_code=404, detail="知识点不存在")
     directory = gs.get_directory(node["directory_id"]) or {}
+    if user is not None:
+        owner = directory.get("owner_id") or ""
+        shared_ok = (not owner) or owner == user.get("id") or directory.get("share_status") == "approved"
+        admin_pending = user.get("role") == "admin" and directory.get("share_status") == "pending"
+        if not shared_ok and not admin_pending:
+            raise HTTPException(status_code=403, detail="无权查看该私有图谱的知识点讲解")
     directory_name = directory.get("name") or "默认目录"
     snapshot = gs.snapshot(node["directory_id"])
     name_map = {n["id"]: n["name"] for n in snapshot["nodes"]}
@@ -70,9 +77,9 @@ def _ready_payload(explanation: dict) -> dict:
 
 
 @router.get("/graph/nodes/{node_id}/explain")
-def get_node_explanation(node_id: str) -> dict:
+def get_node_explanation(node_id: str, request: Request) -> dict:
     """查询知识点当前的 AI 图文讲解：ready（可直接展示）/ stale（内容已变需重生成）/ none。"""
-    _ctx, signature = _node_context(node_id)
+    _ctx, signature = _node_context(node_id, current_user(request))
     cached = get_explain_store().get(node_id)
     if cached and cached.get("signature") == signature and cached.get("explanation"):
         return _ready_payload(cached["explanation"])
@@ -84,10 +91,10 @@ def get_node_explanation(node_id: str) -> dict:
 
 
 @router.post("/graph/nodes/{node_id}/explain")
-def create_node_explanation(node_id: str, req: ExplainRequest | None = None) -> dict:
+def create_node_explanation(node_id: str, request: Request, req: ExplainRequest | None = None) -> dict:
     """生成（或重新生成）知识点的 AI 简约图文讲解，全部可见文字保证不超过 1000 字符。"""
     body = req or ExplainRequest()
-    ctx, signature = _node_context(node_id)
+    ctx, signature = _node_context(node_id, current_user(request))
     store = get_explain_store()
 
     cached = store.get(node_id)

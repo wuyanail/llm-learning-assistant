@@ -17,6 +17,7 @@
 | AI 图文讲解 | 大模型按「简约版模型技能规范」生成结构化图文卡（硬上限 1000 字）；离线智能模板回退；SQLite 缓存与签名失效 |
 | 模拟考试 | 大模型分批命题（选择+主观）+ 离线模板回退；服务端倒计时；选择题精确判分 + 主观题 AI/关键词评阅；SQLite 持久化试卷、进度与解析 |
 | 题目仓库 | pypdf 文本抽取 + 本地规则按部分/章节/题号一一配对；AI 仅批量整理异常题并按内容缓存；SQLite 存来源、题目、选项、答案、解析 |
+| 账号与权限 | SQLite 用户/会话（PBKDF2 密码哈希、30 天登录会话、HttpOnly Cookie + Bearer Token）；管理员/普通用户；系统 / 私有 / 共享审核图谱；题目提交审核 |
 
 ## 目录结构
 
@@ -34,6 +35,8 @@ llm-learning-assistant/
 │   │   ├── store.py         # SQLite+numpy 轻量向量库
 │   │   ├── graph_store.py   # 知识图谱存储（分类目录/节点/关系 CRUD）
 │   │   ├── graph_extract.py # 知识点与关系抽取（LLM / 规则回退）
+│   │   ├── auth_store.py    # 账号存储（用户/角色/密码哈希/登录会话）
+│   │   ├── auth.py          # 登录认证中间件与 current_user / require_admin
 │   │   ├── explainer.py     # AI 简约图文讲解生成（模型技能规范 + 1000 字硬上限）
 │   │   ├── explain_store.py # 图文讲解缓存（签名失效判定）
 │   │   ├── exam_generator.py# 模拟考试组卷（时长题量规则、AI 分批命题、模板回退）
@@ -43,7 +46,7 @@ llm-learning-assistant/
 │   │   ├── question_importer.py # 题库导入管线（配对、统计、AI 仅补异常）
 │   │   ├── question_ai.py       # 异常题 AI 批量整理（按题内容缓存）
 │   │   ├── question_bank_store.py # 题库 SQLite 存储（来源/题目/AI 缓存/统计）
-│   │   └── routes/          # health / documents / qa / graph / explain / exams / question_bank
+│   │   └── routes/          # auth / health / documents / qa / graph / explain / exams / question_bank
 │   ├── requirements.txt
 │   ├── .env.example
 │   ├── graph_smoke_test.py  # 图谱/目录/搜索后端测试
@@ -53,11 +56,14 @@ llm-learning-assistant/
 │   ├── question_bank_smoke_test.py # 题库后端测试（规则解析/上传/缓存/去重/检索）
 │   ├── question_images_smoke_test.py # 题库图片附件/手动编辑/带图组卷测试
 │   ├── bank_exam_smoke_test.py     # 题库接入模拟考试测试（随机/分类抽题/判分）
+│   ├── auth_permission_smoke_test.py # 账号登录/角色权限/共享审核/题目提交审核测试
 │   └── run.py               # 启动入口（自动检测端口占用，支持 --restart）
 ├── frontend/                # Vue 3 + Vite 前端
 │   ├── src/App.vue          # 顶部「对话 / 知识图谱 / 题库 / 考试」标签页 + 聊天界面
 │   ├── src/components/GraphView.vue  # 知识图谱画布、搜索、分类目录与 AI 图文讲解小窗
-│   ├── src/components/QuestionBankView.vue # 题目仓库：PDF 上传、识别报告、题目浏览
+│   ├── src/components/AuthView.vue   # 登录 / 注册普通用户页面
+│   ├── src/components/AdminView.vue  # 管理员：用户管理、题目提交审核、共享图谱审核
+│   ├── src/components/QuestionBankView.vue # 题目仓库：管理员上传/编辑、普通用户浏览/答案展开/提交题目
 │   ├── src/components/ExamView.vue   # 模拟考试：组卷设置、限时答题、成绩与逐题解析
 │   ├── src/api.js
 │   ├── vite.config.js
@@ -155,6 +161,24 @@ EMBEDDING_MOCK=false
 - 注意：切换「模拟向量(384 维)」与「接口向量(如 1536 维)」后，请清空 `backend/data/store` 再重新上传，避免新旧维度混用影响检索质量。
 
 > 向量库选型说明：优先尝试了 ChromaDB，但其 1.x 的 Rust SQLite 后端在部分 Windows 环境（含本机受限工作区）下无法打开数据库文件，0.x 又需本机编译 `chroma-hnswlib`。为保证开箱即用，本脚手架改用 SQLite + numpy 的轻量向量存储（零原生依赖、已验证可用）；数据规模增大后可平滑替换为 Chroma 或 FAISS。
+
+## 账号、角色与权限
+
+系统默认开启登录（除 `/health`、登录/注册等少数公开接口外，所有 `/api/*` 都需要登录）：
+
+- **首次启动默认管理员**：用户名 `admin`，默认密码 `admin123456`（可通过环境变量 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 修改默认值；首次启动会在 `backend/data/store/auth.sqlite3` 创建管理员；**登录后请点击右上角「修改密码」修改默认密码**）。
+- **普通用户注册**：登录页可自行注册普通用户（用户名 2~24 位，密码至少 6 位）；管理员也可在「管理 → 用户管理」创建账号、停用/启用、调整管理员/普通用户角色、重置密码、删除用户（至少保留一个启用的管理员；仍有图谱目录的用户需先处理图谱）。
+- **顶部用户栏**：显示当前用户显示名与角色，可修改自己的密码、退出登录。普通用户没有「管理」标签；管理员才有。
+- **系统知识图谱（所有用户可见）**：升级前已有的所有图谱目录、节点、关系自动迁移为「系统图谱」（`owner_id=''`，`share_status='approved'`），所有登录用户可浏览、搜索、查看 AI 讲解并用于组卷；**仅管理员可修改**（上传/抽取、增删改节点关系、重命名/清空/删除系统目录）。普通用户在系统图谱上看到只读提示，写操作按钮禁用，后端返回 403。
+- **用户私有图谱**：普通用户可在知识图谱页左侧「＋」新建自己的目录（自动成为私有图谱，仅自己可见可编辑）；其他用户和管理员均不能通过常规图谱/搜索/组卷接口访问私有目录。每个用户可拥有多个私有图谱。
+- **申请共享图谱**：私有图谱创建者在目录项点击 `↗` 提交共享申请（无知识点时不可提交），状态变为「共享审核中」，其他用户仍不可见；管理员在「管理 → 共享图谱审核」查看创建者、节点/关系数量与知识点预览，填写备注后「通过共享」或「驳回」。
+  - 通过后状态为「共享图谱」，出现在所有用户目录列表中，其他用户**只读**（可浏览/搜索/查看讲解/组卷，不能编辑、删除或清空）；创建者（及管理员仅对系统图谱）仍可编辑；创建者可随时 `↩` 取消共享恢复私有，或撤回待审核申请；驳回后可重新申请。
+- **题库权限**：
+  - 管理员：可上传/导入题目 PDF 对、手动新增/编辑题目、管理题目图片、删除来源、查看所有题目答案与解析；
+  - 普通用户：可浏览所有题库题目、按题库组卷；**列表接口不返回答案和解析**，题卡显示「答案与解析已隐藏」，点击「查看答案与解析」才调用详情接口按需展示（可再收起）；普通用户没有上传/新增/编辑/图片管理/删除入口，后端对应写接口也仅管理员可用（403）；
+  - **用户题目提交**：普通用户可点击「＋ 提交题目」填写科目、章节、题干、A/B/C/D 选项、答案、解析，提交后进入「待审核」，可在「我的提交记录」查看状态和审核备注；管理员在「管理 → 题目审核」查看完整题目/答案/解析，选择通过（自动创建为题库题目，进入公共题库）或驳回；不能重复审核已处理的申请。
+- **考试范围与历史隔离**：组卷配置与出题只使用当前用户可见的图谱（系统 + 自己的 + 已通过共享的）；不能使用他人私有/待审核/被驳回的图谱出题。考试记录归属创建者；普通用户看不到/打不开别人的试卷，管理员仅可访问自己的和升级前遗留的历史试卷。
+- **测试/本地演示**：可设置环境变量 `AUTH_REQUIRED=false` 跳过登录（测试中以内置管理员上下文运行）；默认 `AUTH_REQUIRED=true`。
 
 ## 知识图谱
 
@@ -317,15 +341,27 @@ EMBEDDING_MOCK=false
 | --- | --- | --- |
 | GET | `/health` | 健康检查 |
 | GET | `/` | 服务信息 |
+| GET | `/api/auth/me` | 当前登录态（无需登录也可调用）：返回 `authenticated / user / auth_required / allow_registration` |
+| POST | `/api/auth/login` | 登录（JSON：`username`、`password`）；返回 `token`（同时写入 `llm_session` HttpOnly Cookie）与 `user` |
+| POST | `/api/auth/register` | 注册普通用户（JSON：`username`、`password`、`display_name`）；自动登录并返回 `token/user` |
+| POST | `/api/auth/logout` | 退出登录并注销当前会话 / 删除 Cookie |
+| POST | `/api/auth/change-password` | 修改自己的密码（JSON：`old_password`、`new_password`） |
+| GET/POST | `/api/auth/users` | 管理员：用户列表 / 创建用户（JSON：`username`、`password`、`display_name`、`role=user\|admin`） |
+| PATCH | `/api/auth/users/{id}` | 管理员：修改显示名/角色/启停用/重置密码；至少保留一个启用管理员 |
+| DELETE | `/api/auth/users/{id}` | 管理员：删除用户（不能删自己/最后一个管理员；仍有图谱目录时需先处理；同步删除该用户题目申请记录） |
 | POST | `/api/documents/upload` | 上传资料入知识库（multipart 字段 `file`）：支持 PDF / DOCX / PPTX / TXT / MD |
 | POST | `/api/qa/ask` | 提问（JSON：`{"question": "..."}`），返回 `answer` 与 `sources` |
 | POST | `/api/qa/ask/stream` | 流式提问（SSE：`sources` → `token`… → `done`） |
-| GET | `/api/graph` | 获取知识图谱；`?directory_id=<id>` 指定分类目录（省略则返回默认首个目录），响应含 `nodes`、`edges`、`directories`、`directory_id`、`documents` |
-| GET | `/api/graph/search` | 知识点关键词搜索：`?q=关键词&directory_id=<id>` 仅搜索该目录；省略 `directory_id` 则全局搜索所有目录 |
-| GET | `/api/graph/directories` | 列出所有分类目录及各自的知识点/关系数量 |
-| POST | `/api/graph/directories` | 新建分类目录（JSON：`{"name": "..."}`），返回新目录及其空图谱 |
-| PUT | `/api/graph/directories/{id}` | 重命名分类目录（JSON：`{"name": "..."}`） |
-| DELETE | `/api/graph/directories/{id}` | 删除分类目录；非空目录需 `?cascade=true` 确认级联删除，至少保留一个目录 |
+| GET | `/api/graph` | 获取当前用户可见的知识图谱；`?directory_id=<id>` 指定分类目录（省略则返回可见的首个目录），响应含 `nodes`、`edges`、`directories`（带 kind/kind_label/is_owner/is_system/share_status/can_edit）、`directory_id`、`directory`、`documents`；私有/待审核目录仅创建者可见，共享图谱审批通过后所有用户可见 |
+| GET | `/api/graph/search` | 知识点关键词搜索：`?q=关键词&directory_id=<id>` 仅搜索该目录（需可读）；省略 `directory_id` 则只全局搜索当前用户可见目录，不泄露私有图谱 |
+| GET | `/api/graph/directories` | 列出当前用户可见的分类目录（系统 + 自己的 + 已通过共享），含共享状态/所有者/是否可编辑 |
+| POST | `/api/graph/directories` | 新建分类目录（JSON：`{"name": "..."}`）；管理员创建「系统图谱」目录，普通用户创建自己的私有图谱目录 |
+| PUT | `/api/graph/directories/{id}` | 重命名分类目录（系统目录仅管理员；用户目录仅创建者） |
+| DELETE | `/api/graph/directories/{id}` | 删除分类目录（系统目录仅管理员且至少保留一个系统目录；用户目录仅创建者）；非空目录需 `?cascade=true` 级联删除 |
+| POST | `/api/graph/directories/{id}/share` | 图谱创建者申请共享自己的私有图谱（需至少 1 个知识点），提交管理员审核 |
+| POST | `/api/graph/directories/{id}/unshare` | 图谱创建者撤回共享申请 / 取消共享 / 驳回后撤回为私有 |
+| GET | `/api/admin/graph-shares` | 管理员：共享图谱审核列表，`?status=pending\|approved\|rejected\|all`；返回创建者、节点/关系数量与知识点名称预览 |
+| POST | `/api/admin/graph-shares/{id}/review` | 管理员：审核共享图谱（JSON：`{"action":"approve"\|"reject","note":"..."}`）；通过后所有用户只读可见 |
 | POST | `/api/graph/extract` | 从资料抽取并合并（JSON：`{"source": null, "directory_id": null}`；`source` 为空表示全部资料，`directory_id` 指定目标目录，缺省为首个目录）。响应含 `created_nodes / created_edges / duplicate_nodes / duplicate_node_names / mode` |
 | POST | `/api/graph/upload` | 知识图谱页直接上传文件并抽取：multipart `file`（PDF/DOCX/PPTX/TXT/MD），可选 `directory_id`、`use_ai`（默认 true）、`add_to_kb`（默认 true，同时写入课程资料知识库）。返回当前目录图谱 + `created_nodes / created_edges / duplicate_nodes / duplicate_node_names / mode / uploaded{filename,ext,characters,chunks,kb_stored,kb_error}` |
 | DELETE | `/api/graph` | 清空图谱；`?directory_id=<id>` 仅清空该目录，省略则清空所有目录内容（保留目录） |
@@ -338,8 +374,8 @@ EMBEDDING_MOCK=false
 | GET | `/api/graph/nodes/{id}/explain` | 查询知识点当前的 AI 图文讲解状态：`ready`（可直接展示）/ `stale`（内容已变需重生成）/ `none`；返回 `explanation`、`char_count`、`limit: 1000`、`mode` 等 |
 | POST | `/api/graph/nodes/{id}/explain` | 生成或重新生成 AI 简约图文讲解（JSON：`{"regenerate": false}`；`true` 为强制重新生成）。全部可见文字保证 ≤ 1000 字符，返回 `explanation`、`char_count`、`limit`、`mode` |
 | GET | `/api/explain/skill` | 查看当前「AI 知识讲解图文生成规范（简约版）」模型技能提示词、字数上限、目标字数与最大小节数 |
-| GET | `/api/exams/options` | 考试配置：时长→题量/配比、难度列表、分值规则、分类目录与全部知识点（供手动选择）；`bank` 字段返回题目仓库可用于组卷的选择题池（总题量及按科目/章节的题量分布） |
-| GET | `/api/exams` | 历史试卷列表（含状态、成绩、得分率、判分方式） |
+| GET | `/api/exams/options` | 考试配置：时长→题量/配比、难度列表、分值规则、**当前用户可见**的分类目录与知识点（供手动选择）；`bank` 字段返回题目仓库可用于组卷的选择题池（总题量及按科目/章节的题量分布） |
+| GET | `/api/exams` | 当前用户的考试历史列表（含状态、成绩、得分率、判分方式）；管理员额外可见升级前遗留记录 |
 | POST | `/api/exams` | 生成模拟卷；JSON：`{"scope": "manual"\|"directory"\|"global"\|"bank_random"\|"bank_category", "difficulty": "easy"\|"medium"\|"hard", "duration_minutes": 30\|60\|120\|180, ...}`。知识图谱范围用 `directory_id` / `knowledge_point_ids`；题库范围 `bank_category` 用 `bank_part_code`（ds/co/os/cn）与可选 `bank_chapter`（如 ds:7，省略为整科）；`bank_random` 无需额外字段。返回待开始试卷（不含答案/解析） |
 | GET | `/api/exams/{id}` | 获取试卷：待开始/进行中返回作答视图（含已保存答案与剩余秒数）；已交卷返回完整成绩、逐题判分与解析 |
 | POST | `/api/exams/{id}/start` | 开始考试：进入 active 并设置截止时间；已开始则幂等返回剩余时间 |
@@ -348,20 +384,24 @@ EMBEDDING_MOCK=false
 | DELETE | `/api/exams/{id}` | 删除一份历史试卷及其成绩记录 |
 | GET | `/api/question-bank/stats` | 题库统计（总题量、本地/AI 整理数量、需人工核对数、来源数、AI 调用/缓存命中总数、部分与章节列表）及来源列表 |
 | GET | `/api/question-bank/sources` | 已导入的题库来源试卷列表 |
-| GET | `/api/question-bank/questions` | 分页检索题目：`?part_code=ds&chapter=ds:1&search=关键词&source_id=&needs_review=true&page=1&page_size=20`；返回题干、选项、答案、解析、来源方式等 |
-| GET | `/api/question-bank/questions/{id}` | 获取单题详情（含原始题目/解析文本与 `images` 图片分组：`stem / option:A-D / explanation`） |
-| POST | `/api/question-bank/questions` | 手动新增题目（JSON：`part_code`、`chapter_key`、`chapter_title`、`stem`、`options[4]`、`answer`、`explanation`）；文字可先留空，保存后上传图片 |
-| PUT | `/api/question-bank/questions/{id}` | 编辑已有题目的题干、选项文字、答案、解析（不影响已上传图片） |
-| POST | `/api/question-bank/questions/{id}/images` | 为题目上传图片附件（multipart：`target` = `stem`/`option:A`-`option:D`/`explanation`，`files` 可多个文件一次多张）；支持 PNG/JPG/WEBP/GIF/BMP、单张≤8MB、每个位置≤10张、单题≤30张 |
+| GET | `/api/question-bank/questions` | 分页检索题目：`?part_code=ds&chapter=ds:1&search=关键词&source_id=&needs_review=true&page=1&page_size=20`；管理员返回完整答案/解析；**普通用户返回的 `answer=null`、`explanation=""`、`answer_hidden=true`**（答案解析图片隐藏），需点击展开调用详情接口 |
+| GET | `/api/question-bank/questions/{id}` | 获取单题详情（登录后按需展开查看答案与解析；含 `images` 图片分组：`stem / option:A-D / explanation`） |
+| POST | `/api/question-bank/questions` | 管理员：手动新增题目（JSON：`part_code`、`chapter_key`、`chapter_title`、`stem`、`options[4]`、`answer`、`explanation`）；普通用户调用返回 403，需走题目提交申请 |
+| PUT | `/api/question-bank/questions/{id}` | 管理员：编辑已有题目的题干、选项文字、答案、解析（不影响已上传图片） |
+| POST | `/api/question-bank/submissions` | 普通用户申请提交题目（JSON：科目/章节/题干/选项/答案/解析）；提交后状态 pending，等待管理员审核 |
+| GET | `/api/question-bank/submissions/mine` | 普通用户查看自己提交的题目申请与审核状态/备注 |
+| GET | `/api/question-bank/submissions` | 管理员：题目申请列表（`?status=pending\|approved\|rejected`） |
+| POST | `/api/question-bank/submissions/{id}/review` | 管理员：审核题目申请（JSON：`{"action":"approve"\|"reject","note":"..."}`）；通过后题目自动进入公共题库，不能重复审核 |
+| POST | `/api/question-bank/questions/{id}/images` | 管理员：为题目上传图片附件（multipart：`target` = `stem`/`option:A`-`option:D`/`explanation`，`files` 可多个文件一次多张）；支持 PNG/JPG/WEBP/GIF/BMP、单张≤8MB、每个位置≤10张、单题≤30张 |
 | GET | `/api/question-bank/images/{id}` | 读取题目图片附件（inline，可在 img 标签直接引用） |
-| DELETE | `/api/question-bank/images/{id}` | 删除某张题目图片并重新计算题目完整性 |
-| POST | `/api/question-bank/import` | 上传题库 PDF 对（multipart：`question_pdf`、`solution_pdf`、可选 `title`、`use_ai=true/false`）。本地规则解析并配对，AI 仅批量整理异常题；返回来源、解析报告与最新统计；相同 PDF 对重复上传返回 `duplicate: true` |
+| DELETE | `/api/question-bank/images/{id}` | 管理员：删除某张题目图片并重新计算题目完整性 |
+| POST | `/api/question-bank/import` | 管理员： 上传题库 PDF 对（multipart：`question_pdf`、`solution_pdf`、可选 `title`、`use_ai=true/false`）。本地规则解析并配对，AI 仅批量整理异常题；返回来源、解析报告与最新统计；相同 PDF 对重复上传返回 `duplicate: true` |
 | DELETE | `/api/question-bank/sources/{id}` | 删除一个题库来源及其题目（不删除用户原始 PDF；AI 缓存保留以便复用） |
 | GET | `/docs` | Swagger 接口文档 |
 
 ## 后续规划（对应课题任务）
 
-1. 用户与学习目标（注册登录、课程/目标/可用时间、学习活动记录）。
+1. 用户与学习目标（注册登录、管理员/用户角色、系统/私有/共享图谱审核、题目提交审核已实现；课程/学习目标/可用时间/学习活动记录待扩展）。
 2. 资料知识库增强（引用位置标注、关键词+向量混合检索、索引管理）。
 3. 智能问答增强（会话历史、证据不足提示、追问）。
 4. 个性化学习计划（分阶段计划生成、任务调整、完成标记）。

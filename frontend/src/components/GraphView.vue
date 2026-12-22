@@ -3,17 +3,22 @@ import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } 
 import {
   getGraph, extractGraph, uploadGraphFile, clearGraph, searchGraph,
   createDirectory, renameDirectory, deleteDirectory,
+  submitGraphDirectoryShare, withdrawGraphDirectoryShare,
   createNode, updateNode, deleteNode,
   createEdge, updateEdge, deleteEdge,
   getNodeExplanation, generateNodeExplanation,
 } from '../api'
 
 const emit = defineEmits(['ask'])
+const props = defineProps({ user: { type: Object, default: null } })
 
 const graph = ref({ nodes: [], edges: [] })
 const documents = ref([])
-const directories = ref([]) // 分类目录列表（含每个目录的 node_count / edge_count）
+const directories = ref([]) // 分类目录列表（含每个目录的 node_count / edge_count / kind / share_status / can_edit）
 const currentDirectoryId = ref('') // 当前选中的分类目录
+const currentDirInfo = computed(() => directories.value.find((d) => d.id === currentDirectoryId.value) || null)
+const canEditCurrent = computed(() => !!currentDirInfo.value?.can_edit)
+const isAdmin = computed(() => props.user?.role === 'admin')
 const loading = ref(true)
 const extracting = ref(false)
 const extractSource = ref('')
@@ -588,6 +593,10 @@ function relayout() {
 // ------------------------------------------------------------ 抽取 / 上传 / 清空
 async function runExtract() {
   if (extracting.value || uploading.value) return
+  if (!canEditCurrent.value) {
+    showToast('当前图谱为只读：系统图谱仅管理员可修改，共享图谱仅创建者可修改', 'err')
+    return
+  }
   extracting.value = true
   const dirLabel = currentDirName.value || '当前目录'
   try {
@@ -610,6 +619,10 @@ async function runExtract() {
 
 function triggerUpload() {
   if (uploading.value || extracting.value) return
+  if (!canEditCurrent.value) {
+    showToast('当前图谱为只读：请选择自己的私有图谱或由管理员操作系统图谱', 'err')
+    return
+  }
   uploadInput.value?.click()
 }
 
@@ -665,6 +678,10 @@ async function onUploadFilesSelected(event) {
 }
 
 function askClearGraph() {
+  if (!canEditCurrent.value) {
+    showToast('当前图谱为只读，不能清空', 'err')
+    return
+  }
   if (!graph.value.nodes.length && !graph.value.edges.length) {
     showToast('当前目录已经是空的')
     return
@@ -683,6 +700,28 @@ function askClearGraph() {
         showToast('清空失败：' + errMsg(e), 'err')
       }
     },
+  }
+}
+
+async function shareDirectory(dir) {
+  if (!dir) return
+  try {
+    const r = await submitGraphDirectoryShare(dir.id)
+    applyGraph(r.data, false)
+    showToast(`已提交「${dir.name}」的共享申请，等待管理员审核后其他用户可见`)
+  } catch (e) {
+    showToast('申请共享失败：' + errMsg(e), 'err')
+  }
+}
+
+async function withdrawDirectoryShare(dir) {
+  if (!dir) return
+  try {
+    const r = await withdrawGraphDirectoryShare(dir.id)
+    applyGraph(r.data, false)
+    showToast(dir.share_status === 'pending' ? '已撤回共享申请，图谱恢复为私有' : '已取消共享，图谱恢复为私有')
+  } catch (e) {
+    showToast('取消共享失败：' + errMsg(e), 'err')
   }
 }
 
@@ -917,6 +956,10 @@ const modalTitle = computed(() => {
 })
 
 function openCreateNode() {
+  if (!canEditCurrent.value) {
+    showToast('当前图谱为只读，不能添加知识点', 'err')
+    return
+  }
   modal.value = {
     type: 'node',
     mode: 'create',
@@ -999,6 +1042,10 @@ async function doDeleteDirectory(dir, cascade) {
 }
 
 function openCreateEdge(prefillFrom = '') {
+  if (!canEditCurrent.value) {
+    showToast('当前图谱为只读，不能添加关系', 'err')
+    return
+  }
   if (graph.value.nodes.length < 2) {
     showToast('至少需要两个知识点才能建立关系', 'err')
     return
@@ -1205,24 +1252,28 @@ onBeforeUnmount(() => {
           accept=".pdf,.docx,.pptx,.txt,.md,.markdown" @change="onUploadFilesSelected"
         />
         <button
-          class="btn upload-btn" :disabled="uploading || extracting"
-          title="上传 PDF / Word(.docx) / PPT(.pptx) / TXT / MD，AI（离线时规则）识别主要知识点并去重合并到当前目录"
+          class="btn upload-btn" :disabled="uploading || extracting || !canEditCurrent"
+          title="上传 PDF / Word(.docx) / PPT(.pptx) / TXT / MD，AI（离线时规则）识别主要知识点并去重合并到当前目录（只读图谱不可用）"
           @click="triggerUpload"
         >{{ uploading ? '上传抽取中…' : '↑ 上传资料' }}</button>
         <div class="extract-group">
-          <select v-model="extractSource" :disabled="extracting || uploading || !documents.length" title="选择抽取范围">
+          <select v-model="extractSource" :disabled="extracting || uploading || !documents.length || !canEditCurrent" title="选择抽取范围">
             <option value="">全部资料</option>
             <option v-for="d in documents" :key="d.source" :value="d.source">{{ d.source }}（{{ d.chunks }} 段）</option>
           </select>
-          <button class="btn primary" :disabled="extracting || uploading || !documents.length" title="抽取并合并到当前目录" @click="runExtract">
+          <button class="btn primary" :disabled="extracting || uploading || !documents.length || !canEditCurrent" title="抽取并合并到当前目录" @click="runExtract">
             {{ extracting ? '抽取中…' : '从资料抽取' }}
           </button>
         </div>
-        <button class="btn" title="添加到当前目录" @click="openCreateNode">＋ 知识点</button>
-        <button class="btn" title="连接当前目录内的两个知识点" :disabled="graph.nodes.length < 2" @click="openCreateEdge()">＋ 关系</button>
+        <button class="btn" title="添加到当前目录" :disabled="!canEditCurrent" @click="openCreateNode">＋ 知识点</button>
+        <button class="btn" title="连接当前目录内的两个知识点" :disabled="!canEditCurrent || graph.nodes.length < 2" @click="openCreateEdge()">＋ 关系</button>
         <button class="btn" :disabled="!graph.nodes.length" @click="relayout">重新布局</button>
-        <button class="btn danger-ghost" title="清空当前目录" :disabled="!graph.nodes.length && !graph.edges.length" @click="askClearGraph">清空</button>
+        <button class="btn danger-ghost" title="清空当前目录" :disabled="!canEditCurrent || (!graph.nodes.length && !graph.edges.length)" @click="askClearGraph">清空</button>
       </div>
+    </div>
+
+    <div v-if="currentDirInfo && !canEditCurrent" class="readonly-hint">
+      🔒 只读图谱：{{ currentDirInfo.kind_label }}。{{ currentDirInfo.is_system ? '系统图谱仅管理员可修改' : '共享图谱仅创建者可修改' }}；你可以浏览、搜索、查看 AI 讲解或用它组卷。每个用户都可以在左侧新建自己的私有图谱目录。
     </div>
 
     <div v-if="!documents.length" class="doc-hint">
@@ -1246,15 +1297,21 @@ onBeforeUnmount(() => {
             @click="switchDirectory(d.id)"
           >
             <svg class="dir-ico" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-            <span class="dir-name">{{ d.name }}</span>
+            <span class="dir-name" :title="d.kind_label">{{ d.name }}</span>
+            <span class="dir-kind" :class="'k-' + d.kind">{{ d.kind_label }}</span>
             <span class="dir-count">{{ d.node_count }}</span>
             <span class="dir-actions">
-              <button title="重命名目录" @click.stop="openRenameDir(d)">✎</button>
-              <button title="删除目录" @click.stop="askDeleteDir(d)">×</button>
+              <button
+                v-if="d.is_owner && !d.is_system" class="share-act"
+                :title="d.share_status === 'pending' ? '撤回共享申请' : d.share_status === 'approved' ? '取消共享（恢复私有）' : d.share_status === 'rejected' ? '重新申请共享' : '申请共享（需管理员审核）'"
+                @click.stop="(d.share_status === 'pending' || d.share_status === 'approved') ? withdrawDirectoryShare(d) : shareDirectory(d)"
+              >{{ d.share_status === 'pending' || d.share_status === 'approved' ? '↩' : '↗' }}</button>
+              <button v-if="d.can_edit" title="重命名目录" @click.stop="openRenameDir(d)">✎</button>
+              <button v-if="d.can_edit" title="删除目录" @click.stop="askDeleteDir(d)">×</button>
             </span>
           </li>
         </ul>
-        <div class="dir-foot">各目录的知识点与关系相互独立；在知识点的「编辑」中可移动到其它目录。</div>
+        <div class="dir-foot">系统图谱所有人可见、仅管理员可修改；用户新建目录为自己的私有图谱，点击目录上的 ↗ 可申请共享，管理员审核通过后其他用户只读可见。各目录知识点与关系相互独立。</div>
       </aside>
 
       <div
@@ -1496,14 +1553,16 @@ onBeforeUnmount(() => {
               <span class="rel-arrow">→</span>
               <span class="rel-self">本知识点</span>
             </template>
-            <button class="mini-del" title="删除该关系" @click="removeEdge(item.id)">×</button>
+            <button v-if="canEditCurrent" class="mini-del" title="删除该关系" @click="removeEdge(item.id)">×</button>
           </li>
           <li v-if="!selectedNodeEdges.length" class="rel-empty">暂无关联关系，可点击「＋ 关系」连接其他知识点。</li>
         </ul>
         <div class="d-actions">
           <button class="btn primary" @click="askAbout(selectedNode)">向 AI 提问</button>
-          <button class="btn" @click="openEditNode(selectedNode)">编辑</button>
-          <button class="btn danger" @click="confirmDeleteSelected">删除</button>
+          <template v-if="canEditCurrent">
+            <button class="btn" @click="openEditNode(selectedNode)">编辑</button>
+            <button class="btn danger" @click="confirmDeleteSelected">删除</button>
+          </template>
         </div>
       </aside>
 
@@ -1518,7 +1577,7 @@ onBeforeUnmount(() => {
           <a class="ep-node" @click="focusNode(selectedEdge.target_id)">{{ nodeName(selectedEdge.target_id) }}</a>
         </div>
         <p class="d-desc">箭头表示关系方向：起点是主体，终点是客体。</p>
-        <div class="d-actions">
+        <div v-if="canEditCurrent" class="d-actions">
           <button class="btn" @click="openEditEdge(selectedEdge)">编辑关系</button>
           <button class="btn danger" @click="confirmDeleteSelected">删除关系</button>
         </div>
@@ -1543,7 +1602,7 @@ onBeforeUnmount(() => {
           </label>
           <label class="field">所属目录
             <select v-model="modal.data.directory_id">
-              <option v-for="d in directories" :key="d.id" :value="d.id">{{ d.name }}{{ d.id === currentDirectoryId ? '（当前目录）' : '' }}</option>
+              <option v-for="d in directories.filter((x) => x.can_edit)" :key="d.id" :value="d.id">{{ d.name }}{{ d.id === currentDirectoryId ? '（当前目录）' : '' }}</option>
             </select>
           </label>
           <label class="field">类型（用于节点颜色标签）
@@ -1692,9 +1751,10 @@ onBeforeUnmount(() => {
 }
 
 /* 分类目录侧栏 */
+.readonly-hint { margin: 0 12px 8px; padding: 8px 12px; font-size: 12px; line-height: 1.65; color: #475569; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; }
 .g-main { flex: 1; min-height: 0; display: flex; }
 .dir-sidebar {
-  width: 218px;
+  width: 242px;
   flex: none;
   display: flex;
   flex-direction: column;
@@ -1753,6 +1813,12 @@ onBeforeUnmount(() => {
 .dir-ico { flex: none; color: #94a3b8; }
 .dir-item.active .dir-ico { color: #2563eb; }
 .dir-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dir-kind { flex: none; font-size: 9.5px; font-weight: 500; padding: 1px 5px; border-radius: 4px; white-space: nowrap; }
+.dir-kind.k-system { background: #f1f5f9; color: #64748b; }
+.dir-kind.k-private { background: #f0f9ff; color: #0369a1; }
+.dir-kind.k-pending { background: #fffbeb; color: #b45309; }
+.dir-kind.k-shared { background: #ecfdf5; color: #047857; }
+.dir-kind.k-rejected { background: #fef2f2; color: #b91c1c; }
 .dir-count {
   flex: none;
   min-width: 22px;
@@ -1780,6 +1846,8 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 .dir-actions button:hover { color: #1d4ed8; background: #dbeafe; }
+.dir-actions button.share-act { color: #0f766e; font-weight: 700; }
+.dir-actions button.share-act:hover { color: #0f766e; background: #ccfbf1; }
 .dir-actions button:last-child:hover { color: #dc2626; background: #fee2e2; }
 .dir-foot {
   padding: 9px 12px 11px;

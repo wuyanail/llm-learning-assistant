@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     embedding_mock: bool = True
     embedding_dim: int = 384
 
+    # 账号与权限（登录默认开启；测试/本地演示可设 AUTH_REQUIRED=false 跳过登录）
+    auth_required: bool = True
+    admin_username: str = "admin"
+    admin_password: str = "admin123456"
+    allow_registration: bool = True
+
     # 检索参数
     chunk_size: int = 500
     chunk_overlap: int = 80

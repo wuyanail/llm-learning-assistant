@@ -17,6 +17,7 @@ _tmp = Path(__file__).resolve().parent / "_test_tmp" / ("qimg_" + uuid.uuid4().h
 os.environ["DATA_DIR"] = str(_tmp)
 os.environ["STORE_DIR"] = str(_tmp / "store")
 os.environ["LLM_MOCK"] = "true"
+os.environ["AUTH_REQUIRED"] = "false"
 os.environ["EMBEDDING_MOCK"] = "true"
 
 from fastapi.testclient import TestClient

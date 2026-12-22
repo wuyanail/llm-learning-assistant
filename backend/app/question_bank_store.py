@@ -114,6 +114,23 @@ class QuestionBankStore:
                 "created_at TEXT NOT NULL"
                 ")"
             )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS question_submissions ("
+                "id TEXT PRIMARY KEY,"
+                "user_id TEXT NOT NULL,"
+                "username TEXT NOT NULL DEFAULT '',"
+                "display_name TEXT NOT NULL DEFAULT '',"
+                "status TEXT NOT NULL DEFAULT 'pending',"
+                "payload_json TEXT NOT NULL,"
+                "review_note TEXT NOT NULL DEFAULT '',"
+                "reviewed_by TEXT NOT NULL DEFAULT '',"
+                "submitted_at TEXT NOT NULL,"
+                "reviewed_at TEXT NOT NULL DEFAULT '',"
+                "question_id TEXT NOT NULL DEFAULT ''"
+                ")"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_qsub_user ON question_submissions(user_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_qsub_status ON question_submissions(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_qb_source ON questions(source_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_qb_chapter ON questions(chapter_uid)")
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_qb_unique ON questions(source_id, chapter_uid, number)")
@@ -663,6 +680,122 @@ class QuestionBankStore:
             "parts": parts,
             "chapters": chapters,
         }
+
+    # ------------------------------------------------------------------ 用户题目提交 / 管理员审核
+    @staticmethod
+    def _row_submission(row: sqlite3.Row) -> dict:
+        d = dict(row)
+        try:
+            payload = json.loads(d.pop("payload_json", "{}") or "{}")
+        except json.JSONDecodeError:
+            payload = {}
+        out = dict(payload)
+        out.update(d)
+        return out
+
+    def create_submission(self, user: dict, payload: dict) -> dict:
+        part_code = str(payload.get("part_code") or "").strip().lower()
+        if part_code not in PART_NAMES:
+            raise ValueError("请选择有效的科目分类（数据结构 / 计算机组成原理 / 操作系统 / 计算机网络）")
+        stem = str(payload.get("stem") or "").strip()
+        if not stem:
+            raise ValueError("题干不能为空")
+        raw_options = payload.get("options") or []
+        options = [str(raw_options[i]).strip() if i < len(raw_options) else "" for i in range(4)]
+        if any(not o for o in options):
+            raise ValueError("请完整填写 A、B、C、D 四个选项")
+        answer = str(payload.get("answer") or "").strip().upper()
+        if answer not in ("A", "B", "C", "D"):
+            raise ValueError("答案必须为 A / B / C / D 之一")
+        explanation = str(payload.get("explanation") or "").strip()
+        if not explanation:
+            raise ValueError("请填写答案解析，方便管理员审核")
+        clean = {
+            "part_code": part_code,
+            "part_name": PART_NAMES[part_code],
+            "chapter_key": str(payload.get("chapter_key") or "").strip()[:16] or "1",
+            "chapter_title": str(payload.get("chapter_title") or "").strip()[:60],
+            "stem": stem,
+            "options": options,
+            "answer": answer,
+            "explanation": explanation,
+        }
+        sid = "sub_" + uuid.uuid4().hex[:12]
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "INSERT INTO question_submissions (id, user_id, username, display_name, status, payload_json, submitted_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (
+                    sid,
+                    user.get("id") or "",
+                    user.get("username") or "",
+                    user.get("display_name") or user.get("username") or "",
+                    "pending",
+                    json.dumps(clean, ensure_ascii=False),
+                    _now_iso(),
+                ),
+            )
+            row = conn.execute("SELECT * FROM question_submissions WHERE id=?", (sid,)).fetchone()
+            return self._row_submission(row)
+
+    def list_submissions(self, user_id: str | None = None, status: str | None = None) -> list[dict]:
+        where = []
+        params: list[Any] = []
+        if user_id:
+            where.append("user_id = ?")
+            params.append(user_id)
+        if status:
+            where.append("status = ?")
+            params.append(status)
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM question_submissions {where_sql} ORDER BY submitted_at DESC, rowid DESC",
+                params,
+            ).fetchall()
+            return [self._row_submission(r) for r in rows]
+
+    def get_submission(self, submission_id: str) -> dict | None:
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM question_submissions WHERE id=?", (submission_id,)).fetchone()
+            return self._row_submission(row) if row else None
+
+    def delete_user_submissions(self, user_id: str) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute("DELETE FROM question_submissions WHERE user_id=?", (user_id,))
+
+    def review_submission(self, submission_id: str, action: str, note: str, reviewer: str) -> dict:
+        sub = self.get_submission(submission_id)
+        if not sub:
+            raise KeyError("题目申请不存在")
+        if sub.get("status") != "pending":
+            raise ValueError("该题目申请已处理，不能重复审核")
+        if action not in ("approve", "reject"):
+            raise ValueError("审核动作无效")
+        question = None
+        question_id = ""
+        if action == "approve":
+            question = self.create_manual_question(
+                {
+                    "part_code": sub["part_code"],
+                    "chapter_key": sub.get("chapter_key") or "1",
+                    "chapter_title": sub.get("chapter_title") or "",
+                    "stem": sub["stem"],
+                    "options": sub["options"],
+                    "answer": sub["answer"],
+                    "explanation": sub["explanation"],
+                }
+            )
+            question_id = question["id"]
+            status = "approved"
+        else:
+            status = "rejected"
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE question_submissions SET status=?, review_note=?, reviewed_by=?, reviewed_at=?, question_id=? WHERE id=?",
+                (status, (note or "").strip()[:300], reviewer, _now_iso(), question_id, submission_id),
+            )
+        return {"submission": self.get_submission(submission_id), "question": question}
 
     # ------------------------------------------------------------------ AI 缓存
     def cache_get(self, key: str) -> dict | None:

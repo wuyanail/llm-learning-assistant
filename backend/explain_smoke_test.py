@@ -17,6 +17,7 @@ if hasattr(sys.stdout, "reconfigure"):
 _tmp = Path(__file__).resolve().parent / "_test_tmp" / ("explain_" + uuid.uuid4().hex[:8])
 os.environ["DATA_DIR"] = str(_tmp)
 os.environ["STORE_DIR"] = str(_tmp / "store")
+os.environ["AUTH_REQUIRED"] = "false"
 
 from fastapi.testclient import TestClient
 

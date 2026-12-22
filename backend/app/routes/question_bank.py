@@ -6,10 +6,11 @@ import re
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from app.auth import current_user, require_admin
 from app.config import get_settings
 from app.question_bank_store import IMAGE_TARGETS, get_question_bank_store
 from app.question_importer import import_question_pair
@@ -32,6 +33,21 @@ class CreateQuestionRequest(QuestionContentRequest):
     part_code: str
     chapter_key: str = "1"
     chapter_title: str = ""
+
+
+class SubmissionRequest(BaseModel):
+    part_code: str
+    chapter_key: str = "1"
+    chapter_title: str = ""
+    stem: str
+    options: list[str] = []
+    answer: str = "A"
+    explanation: str = ""
+
+
+class SubmissionReviewRequest(BaseModel):
+    action: str  # approve | reject
+    note: str = ""
 
 
 def _uploads_dir() -> Path:
@@ -87,6 +103,7 @@ def question_bank_sources() -> dict:
 
 @router.get("/question-bank/questions")
 def question_bank_questions(
+    request: Request,
     part_code: str | None = None,
     chapter: str | None = None,
     search: str | None = None,
@@ -95,7 +112,9 @@ def question_bank_questions(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
 ) -> dict:
-    return get_question_bank_store().list_questions(
+    user = current_user(request)
+    store = get_question_bank_store()
+    result = store.list_questions(
         part_code=part_code or None,
         chapter_uid=chapter or None,
         search=search or None,
@@ -104,6 +123,18 @@ def question_bank_questions(
         page=page,
         page_size=page_size,
     )
+    if user.get("role") != "admin":
+        # 普通用户列表不直接返回答案/解析，需点击“展开答案及解析”后调用详情接口查看
+        for item in result.get("items", []):
+            item["answer"] = None
+            item["explanation"] = ""
+            item["answer_hidden"] = True
+            images = item.get("images") or {}
+            item["images"] = {k: v for k, v in images.items() if k != "explanation"}
+    else:
+        for item in result.get("items", []):
+            item["answer_hidden"] = False
+    return result
 
 
 @router.get("/question-bank/questions/{question_id}")
@@ -115,8 +146,9 @@ def question_bank_question_detail(question_id: str) -> dict:
 
 
 @router.post("/question-bank/questions")
-def question_bank_create_question(req: CreateQuestionRequest) -> dict:
-    """手动新增一道题目（可先保存文字，再上传题干/选项/解析图片）。"""
+def question_bank_create_question(req: CreateQuestionRequest, request: Request) -> dict:
+    """手动新增一道题目（仅管理员）。"""
+    require_admin(request)
     store = get_question_bank_store()
     try:
         q = store.create_manual_question(req.model_dump())
@@ -126,8 +158,9 @@ def question_bank_create_question(req: CreateQuestionRequest) -> dict:
 
 
 @router.put("/question-bank/questions/{question_id}")
-def question_bank_update_question(question_id: str, req: QuestionContentRequest) -> dict:
-    """编辑已有题目内容（题干、选项文字、答案、解析）；图片通过独立附件接口管理。"""
+def question_bank_update_question(question_id: str, req: QuestionContentRequest, request: Request) -> dict:
+    """编辑已有题目内容（仅管理员）；图片通过独立附件接口管理。"""
+    require_admin(request)
     store = get_question_bank_store()
     try:
         q = store.update_question_content(question_id, req.model_dump())
@@ -141,10 +174,12 @@ def question_bank_update_question(question_id: str, req: QuestionContentRequest)
 @router.post("/question-bank/questions/{question_id}/images")
 def question_bank_upload_images(
     question_id: str,
+    request: Request,
     target: str = Form("stem"),
     files: list[UploadFile] = File(...),
 ) -> dict:
-    """给题目的题干 / 选项 A-D / 解析上传图片附件（支持一次多张）。"""
+    """给题目的题干 / 选项 A-D / 解析上传图片附件（仅管理员，支持一次多张）。"""
+    require_admin(request)
     store = get_question_bank_store()
     q = store.get_question(question_id)
     if not q:
@@ -213,7 +248,8 @@ def question_bank_get_image(image_id: str):
 
 
 @router.delete("/question-bank/images/{image_id}")
-def question_bank_delete_image(image_id: str) -> dict:
+def question_bank_delete_image(image_id: str, request: Request) -> dict:
+    require_admin(request)
     store = get_question_bank_store()
     row = store.get_image(image_id)
     if not row:
@@ -232,12 +268,14 @@ def question_bank_delete_image(image_id: str) -> dict:
 
 @router.post("/question-bank/import")
 def question_bank_import(
+    request: Request,
     question_pdf: UploadFile = File(...),
     solution_pdf: UploadFile = File(...),
     title: str | None = Form(None),
     use_ai: bool = Form(True),
 ) -> dict:
-    """上传题目 PDF 与对应解析 PDF，本地规则优先解析；AI 仅批量整理本地无法确定的异常题。"""
+    """上传题目 PDF 与对应解析 PDF（仅管理员）；AI 仅批量整理本地无法确定的异常题。"""
+    require_admin(request)
     store = get_question_bank_store()
     q_name = _safe_filename(question_pdf.filename or "题目.pdf")
     s_name = _safe_filename(solution_pdf.filename or "解析.pdf")
@@ -303,7 +341,8 @@ def question_bank_import(
 
 
 @router.delete("/question-bank/sources/{source_id}")
-def question_bank_delete_source(source_id: str) -> dict:
+def question_bank_delete_source(source_id: str, request: Request) -> dict:
+    require_admin(request)
     store = get_question_bank_store()
     image_files = store.list_source_image_files(source_id)
     source = store.delete_source(source_id)
@@ -330,3 +369,46 @@ def question_bank_delete_source(source_id: str) -> dict:
         except Exception:
             pass
     return {"deleted": source_id, "stats": store.get_stats(), "sources": store.list_sources()}
+
+
+# ------------------------------------------------------------------ 用户题目提交 / 管理员审核
+@router.post("/question-bank/submissions")
+def question_bank_submit(req: SubmissionRequest, request: Request) -> dict:
+    """普通用户申请提交题目，进入待管理员审核队列；不可直接创建题库题目。"""
+    user = current_user(request)
+    store = get_question_bank_store()
+    try:
+        sub = store.create_submission(user, req.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"submission": sub, "message": "题目已提交，等待管理员审核"}
+
+
+@router.get("/question-bank/submissions/mine")
+def question_bank_my_submissions(request: Request) -> dict:
+    user = current_user(request)
+    return {"submissions": get_question_bank_store().list_submissions(user_id=user["id"])}
+
+
+@router.get("/question-bank/submissions")
+def question_bank_admin_submissions(request: Request, status: str | None = Query(default=None)) -> dict:
+    require_admin(request)
+    return {"submissions": get_question_bank_store().list_submissions(status=(status or None))}
+
+
+@router.post("/question-bank/submissions/{submission_id}/review")
+def question_bank_review_submission(submission_id: str, req: SubmissionReviewRequest, request: Request) -> dict:
+    admin = require_admin(request)
+    store = get_question_bank_store()
+    try:
+        result = store.review_submission(submission_id, req.action, req.note, admin.get("username") or "admin")
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {
+        "submission": result["submission"],
+        "question": result["question"],
+        "stats": store.get_stats(),
+        "sources": store.list_sources(),
+    }

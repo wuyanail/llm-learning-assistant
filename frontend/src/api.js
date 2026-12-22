@@ -2,6 +2,34 @@ import axios from 'axios'
 
 const http = axios.create({ baseURL: '/', timeout: 120000 })
 
+// 登录态：本地保存 Bearer token；同时后端登录会写入 HttpOnly Cookie（图片/附件 <img> 同源自动携带）
+http.interceptors.request.use((config) => {
+  const token = localStorage.getItem('llm_auth_token')
+  if (token) config.headers.Authorization = `Bearer ${token}`
+  return config
+})
+http.interceptors.response.use(
+  (r) => r,
+  (err) => {
+    const url = String(err.config?.url || '')
+    if (err.response?.status === 401 && !url.includes('/api/auth/')) {
+      window.dispatchEvent(new CustomEvent('llm-auth-expired'))
+    }
+    return Promise.reject(err)
+  },
+)
+
+// ---------------- 账号与权限 ----------------
+export const getAuthMe = () => http.get('/api/auth/me')
+export const loginAccount = (username, password) => http.post('/api/auth/login', { username, password })
+export const registerAccount = (payload) => http.post('/api/auth/register', payload)
+export const logoutAccount = () => http.post('/api/auth/logout')
+export const changeOwnPassword = (old_password, new_password) => http.post('/api/auth/change-password', { old_password, new_password })
+export const listAuthUsers = () => http.get('/api/auth/users')
+export const createAuthUser = (payload) => http.post('/api/auth/users', payload)
+export const updateAuthUser = (id, payload) => http.patch(`/api/auth/users/${id}`, payload)
+export const deleteAuthUser = (id) => http.delete(`/api/auth/users/${id}`)
+
 export const health = () => http.get('/health')
 export const ask = (question) => http.post('/api/qa/ask', { question })
 export const upload = (file) => {
@@ -69,6 +97,11 @@ export const deleteExam = (id) => http.delete(`/api/exams/${id}`)
 // ---------------- 题目仓库 ----------------
 export const getQuestionBankStats = () => http.get('/api/question-bank/stats')
 export const listQuestionBank = (params = {}) => http.get('/api/question-bank/questions', { params })
+export const getQuestionBankQuestion = (id) => http.get(`/api/question-bank/questions/${id}`)
+export const submitQuestionBankQuestion = (payload) => http.post('/api/question-bank/submissions', payload)
+export const getMyQuestionBankSubmissions = () => http.get('/api/question-bank/submissions/mine')
+export const listQuestionBankSubmissions = (params = {}) => http.get('/api/question-bank/submissions', { params })
+export const reviewQuestionBankSubmission = (id, payload) => http.post(`/api/question-bank/submissions/${id}/review`, payload)
 export const importQuestionBank = (formData) =>
   http.post('/api/question-bank/import', formData, { timeout: 600000 })
 export const deleteQuestionBankSource = (sourceId) =>
@@ -83,14 +116,21 @@ export const uploadQuestionBankImage = (questionId, target, files) => {
 }
 export const deleteQuestionBankImage = (imageId) => http.delete(`/api/question-bank/images/${imageId}`)
 
+// 图谱共享 / 管理员审核
+export const submitGraphDirectoryShare = (id) => http.post(`/api/graph/directories/${id}/share`)
+export const withdrawGraphDirectoryShare = (id) => http.post(`/api/graph/directories/${id}/unshare`)
+export const listAdminGraphShares = (status = 'pending') => http.get('/api/admin/graph-shares', { params: { status } })
+export const reviewAdminGraphShare = (id, payload) => http.post(`/api/admin/graph-shares/${id}/review`, payload)
+
 /**
  * 流式问答：通过 fetch + ReadableStream 读取后端 SSE。
  * 回调：onSources(来源数组) / onToken(文本片段) / onDone()
  */
 export async function askStream(question, { onSources, onToken, onDone } = {}) {
+  const token = localStorage.getItem('llm_auth_token')
   const resp = await fetch('/api/qa/ask/stream', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: JSON.stringify({ question }),
   })
   if (!resp.ok || !resp.body) {

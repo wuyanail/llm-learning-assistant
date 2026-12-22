@@ -19,6 +19,7 @@ os.environ["DATA_DIR"] = str(_tmp)
 os.environ["STORE_DIR"] = str(_tmp / "store")
 # 测试固定走离线规则抽取与确定性模拟向量，避免受真实 backend/.env 的大模型配置影响
 os.environ["LLM_MOCK"] = "true"
+os.environ["AUTH_REQUIRED"] = "false"
 os.environ["EMBEDDING_MOCK"] = "true"
 
 from fastapi.testclient import TestClient
