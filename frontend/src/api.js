@@ -19,6 +19,13 @@ http.interceptors.response.use(
   },
 )
 
+// ---------------- 对话历史（按登录用户保存） ----------------
+export const listChats = () => http.get('/api/chats')
+export const createChat = (title = '') => http.post('/api/chats', { title })
+export const getChat = (id) => http.get(`/api/chats/${id}`)
+export const appendChatMessage = (id, payload) => http.post(`/api/chats/${id}/messages`, payload)
+export const deleteChat = (id) => http.delete(`/api/chats/${id}`)
+
 // ---------------- 账号与权限 ----------------
 export const getAuthMe = () => http.get('/api/auth/me')
 export const loginAccount = (username, password) => http.post('/api/auth/login', { username, password })

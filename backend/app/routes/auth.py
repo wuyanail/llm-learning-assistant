@@ -188,6 +188,11 @@ def admin_delete_user(user_id: str, request: Request) -> dict:
         get_question_bank_store().delete_user_submissions(user_id)
     except Exception:
         pass
+    try:
+        from app.chat_store import get_chat_store
+        get_chat_store().delete_user_chats(user_id)
+    except Exception:
+        pass
     return {"user": user, "users": store.list_users()}
 
 

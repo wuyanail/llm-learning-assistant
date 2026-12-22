@@ -2,15 +2,19 @@
 import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import {
   health, askStream, upload, getAuthMe, logoutAccount, changeOwnPassword, cancelOwnAccount,
+  listChats, createChat, getChat, appendChatMessage, deleteChat,
 } from './api'
 import AuthView from './components/AuthView.vue'
 import AdminView from './components/AdminView.vue'
+import AccountView from './components/AccountView.vue'
+import PersonalView from './components/PersonalView.vue'
 import GraphView from './components/GraphView.vue'
 import ExamView from './components/ExamView.vue'
 import QuestionBankView from './components/QuestionBankView.vue'
 
 const tab = ref('chat') // 'chat' | 'graph' | 'bank' | 'exam' | 'admin'
 const sidebarOpen = ref(false)
+const userMenuOpen = ref(false)
 const currentUser = ref(null)
 const authLoading = ref(true)
 const isAdmin = computed(() => currentUser.value?.role === 'admin')
@@ -22,6 +26,7 @@ const pwdForm = reactive({ old_password: '', new_password: '', confirm: '' })
 const canCancelOwn = computed(() => currentUser.value?.role === 'admin' && !currentUser.value?.is_super_admin)
 const pageTitle = computed(() => ({
   chat: '对话', graph: '知识图谱', bank: '题目仓库', exam: '模拟考试', admin: '系统管理',
+  profile: '个人信息', account: '账户管理',
 }[tab.value] || '对话'))
 const cancelModal = ref(false)
 const cancelPassword = ref('')
@@ -36,13 +41,18 @@ const chatEl = ref(null)
 const fileInput = ref(null)
 
 let msgId = 0
+const chats = ref([])
+const activeChatId = ref(null)
+const chatsLoading = ref(false)
+const chatSending = ref(false)
 
 function selectTab(next) {
   tab.value = next
   sidebarOpen.value = false
+  userMenuOpen.value = false
 }
 
-watch(tab, () => { sidebarOpen.value = false })
+watch(tab, () => { sidebarOpen.value = false; userMenuOpen.value = false })
 
 function now() {
   return new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
@@ -68,10 +78,8 @@ async function checkHealth() {
   try {
     const r = await health()
     connected.value = r.data.status === 'ok'
-    push('system', connected.value ? '已连接到后端，上传资料后即可提问' : '后端状态异常')
   } catch (e) {
     connected.value = false
-    push('system', '无法连接后端，请确认「启动后端.cmd」已运行')
   }
 }
 
@@ -98,25 +106,48 @@ async function onUpload(ev) {
 
 async function send() {
   const q = input.value.trim()
-  if (!q || uploading.value) return
-  push('user', q)
-  input.value = ''
-  autoReset()
-  const idx = messages.value.length
-  messages.value.push({ id: ++msgId, role: 'assistant', content: '', sources: [], time: now(), streaming: true })
-  const msg = () => messages.value[idx]
-  await scrollToBottom()
+  if (!q || uploading.value || chatSending.value) return
+  chatSending.value = true
   try {
-    await askStream(q, {
-      onSources: (sources) => { msg().sources = sources },
-      onToken: (token) => { msg().content += token; scrollToBottom() },
-      onDone: () => { msg().streaming = false; scrollToBottom() },
-    })
+    let chatId = activeChatId.value
+    if (!chatId) {
+      const cr = await createChat(q.replace(/\s+/g, ' ').slice(0, 28))
+      chatId = cr.data.chat.id
+      activeChatId.value = chatId
+      chats.value = [cr.data.chat, ...chats.value.filter((c) => c.id !== chatId)]
+    }
+    push('user', q)
+    input.value = ''
+    autoReset()
+    await appendChatMessage(chatId, { role: 'user', content: q }).catch(() => {})
+    const idx = messages.value.length
+    messages.value.push({ id: ++msgId, role: 'assistant', content: '', sources: [], time: now(), streaming: true })
+    const msg = () => messages.value[idx]
+    await scrollToBottom()
+    try {
+      await askStream(q, {
+        onSources: (sources) => { msg().sources = sources },
+        onToken: (token) => { msg().content += token; scrollToBottom() },
+        onDone: () => { msg().streaming = false; scrollToBottom() },
+      })
+    } catch (e) {
+      msg().streaming = false
+      if (!msg().content) msg().content = `⚠️ 请求失败：${e.message}`
+      else msg().content += `\n\n⚠️ 中断：${e.message}`
+      scrollToBottom()
+    }
+    const assistant = msg()
+    if (assistant && assistant.content && chatId) {
+      await appendChatMessage(chatId, {
+        role: 'assistant', content: assistant.content, sources: assistant.sources || [],
+      }).catch(() => {})
+    }
+    await loadChats()
   } catch (e) {
-    msg().streaming = false
-    if (!msg().content) msg().content = `⚠️ 请求失败：${e.message}`
-    else msg().content += `\n\n⚠️ 中断：${e.message}`
-    scrollToBottom()
+    push('system', `⚠️ 发送失败：${e.response?.data?.detail || e.message || '请求失败'}`)
+  } finally {
+    chatSending.value = false
+    await scrollToBottom()
   }
 }
 
@@ -140,13 +171,69 @@ function onKeydown(e) {
   }
 }
 
-function clearChat() {
+async function loadChats() {
+  if (!currentUser.value) { chats.value = []; return }
+  chatsLoading.value = true
+  try {
+    chats.value = (await listChats()).data.chats || []
+  } catch (e) {
+    /* 对话列表加载失败不阻塞聊天 */
+  } finally {
+    chatsLoading.value = false
+  }
+}
+
+async function startNewChat() {
+  if (chatSending.value) return
+  activeChatId.value = null
   messages.value = []
+  input.value = ''
+  tab.value = 'chat'
+  sidebarOpen.value = false
+  await scrollToBottom()
+}
+
+async function openChat(chatId) {
+  if (chatSending.value) return
+  if (chatId === activeChatId.value) {
+    tab.value = 'chat'
+    sidebarOpen.value = false
+    return
+  }
+  try {
+    const r = await getChat(chatId)
+    const chat = r.data.chat
+    activeChatId.value = chat.id
+    messages.value = chat.messages || []
+    tab.value = 'chat'
+    sidebarOpen.value = false
+    await scrollToBottom()
+  } catch (e) {
+    push('system', '⚠️ 加载对话失败：' + (e.response?.data?.detail || e.message))
+  }
+}
+
+async function deleteChatItem(chat) {
+  if (chatSending.value) return
+  if (!window.confirm(`删除对话「${chat.title}」？删除后不可恢复。`)) return
+  try {
+    await deleteChat(chat.id)
+    if (activeChatId.value === chat.id) {
+      activeChatId.value = null
+      messages.value = []
+    }
+    await loadChats()
+  } catch (e) {
+    push('system', '⚠️ 删除对话失败：' + (e.response?.data?.detail || e.message))
+  }
 }
 
 // 从知识图谱详情面板发起提问：切回对话页并发送
 function askAbout(question) {
+  if (chatSending.value) return
   tab.value = 'chat'
+  activeChatId.value = null
+  messages.value = []
   nextTick(() => {
     input.value = question
     autoReset()
@@ -159,6 +246,7 @@ async function loadAuth() {
     const r = await getAuthMe()
     currentUser.value = r.data.user || null
     if (!currentUser.value) localStorage.removeItem('llm_auth_token')
+    else await loadChats()
   } catch (e) {
     currentUser.value = null
   } finally {
@@ -170,7 +258,10 @@ function onAuthenticated(user) {
   currentUser.value = user
   tab.value = 'chat'
   messages.value = []
-  push('system', `已登录为「${user.display_name}」（${user.role_label}）`)
+  activeChatId.value = null
+  chats.value = []
+  userMenuOpen.value = false
+  loadChats()
 }
 
 async function doLogout() {
@@ -179,6 +270,9 @@ async function doLogout() {
   currentUser.value = null
   tab.value = 'chat'
   messages.value = []
+  chats.value = []
+  activeChatId.value = null
+  userMenuOpen.value = false
   pwdModal.value = false
 }
 
@@ -188,6 +282,11 @@ function handleAuthExpired() {
   currentUser.value = null
   tab.value = 'chat'
   messages.value = []
+  chats.value = []
+  activeChatId.value = null
+  userMenuOpen.value = false
+  pwdModal.value = false
+  cancelModal.value = false
 }
 
 function openPwdModal() {
@@ -234,6 +333,9 @@ async function doCancelOwnAccount() {
     currentUser.value = null
     tab.value = 'chat'
     messages.value = []
+    chats.value = []
+    activeChatId.value = null
+    userMenuOpen.value = false
     pwdModal.value = false
   } catch (e) {
     cancelError.value = e.response?.data?.detail || e.message || '注销失败'
@@ -260,6 +362,7 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
   />
   <div v-else class="app" :class="{ 'sidebar-open': sidebarOpen }">
     <div v-if="sidebarOpen" class="sidebar-backdrop" @click="sidebarOpen = false"></div>
+    <div v-if="userMenuOpen" class="user-menu-backdrop" @click="userMenuOpen = false"></div>
     <aside class="sidebar">
       <div class="brand">
         <span class="logo">AI</span>
@@ -268,6 +371,11 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
           <small>Learning Workspace</small>
         </div>
       </div>
+
+      <button class="new-chat-btn" :disabled="chatSending" @click="startNewChat">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        <span>新对话</span>
+      </button>
 
       <div class="side-section">工作台</div>
       <nav class="tabs side-nav" aria-label="主导航">
@@ -293,21 +401,52 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
         </button>
       </nav>
 
-      <div class="side-spacer"></div>
+      <div v-if="tab === 'chat'" class="chat-history">
+        <div class="chat-history-head">
+          <span class="side-section">最近对话</span>
+          <span v-if="chats.length" class="chat-count">{{ chats.length }}</span>
+        </div>
+        <div v-if="chatsLoading && !chats.length" class="chat-history-empty">加载中…</div>
+        <div v-else-if="!chats.length" class="chat-history-empty">暂无历史对话<br />发送第一条消息后自动保存</div>
+        <ul v-else class="chat-list">
+          <li v-for="c in chats" :key="c.id" class="chat-item" :class="{ active: c.id === activeChatId }">
+            <button class="chat-open" :disabled="chatSending" :title="c.title" @click="openChat(c.id)">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span class="chat-title">{{ c.title }}</span>
+            </button>
+            <button class="chat-del" :disabled="chatSending" title="删除对话" @click.stop="deleteChatItem(c)">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13"/></svg>
+            </button>
+          </li>
+        </ul>
+      </div>
+      <div v-else class="side-spacer"></div>
 
       <div class="side-footer">
-        <div class="side-section">当前账号</div>
-        <div class="user-chip" :title="`${currentUser.username} · ${currentUser.role_label}`">
-          <span class="user-ava">{{ userInitial }}</span>
-          <span class="user-meta">
-            <b>{{ currentUser.display_name }}</b>
-            <small>{{ currentUser.role_label }}</small>
-          </span>
-        </div>
-        <div class="side-utils">
-          <button class="ghost side-util" @click="openPwdModal">修改密码</button>
-          <button v-if="canCancelOwn" class="ghost side-util cancel-account-btn" title="注销当前管理员账号（停用并退出登录）" @click="openCancelModal">注销账号</button>
-          <button class="ghost side-util" @click="doLogout">退出登录</button>
+        <div class="user-area">
+          <div v-if="userMenuOpen" class="user-menu" role="menu">
+            <button class="user-menu-item" role="menuitem" @click="selectTab('profile')">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c.7-4 3.7-6 8-6s7.3 2 8 6"/></svg>
+              <span>个人信息</span>
+            </button>
+            <button class="user-menu-item" role="menuitem" @click="selectTab('account')">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+              <span>账户管理</span>
+            </button>
+            <div class="user-menu-divider"></div>
+            <button class="user-menu-item danger" role="menuitem" @click="doLogout">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
+              <span>退出登录</span>
+            </button>
+          </div>
+          <button class="user-chip" :class="{ open: userMenuOpen }" :aria-expanded="userMenuOpen" :title="`${currentUser.username} · ${currentUser.role_label}`" @click="userMenuOpen = !userMenuOpen">
+            <span class="user-ava">{{ userInitial }}</span>
+            <span class="user-meta">
+              <b>{{ currentUser.display_name }}</b>
+              <small>{{ currentUser.role_label }}</small>
+            </span>
+            <svg class="user-chevron" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
         </div>
       </div>
     </aside>
@@ -327,7 +466,7 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
           <span class="status" :class="{ on: connected === true, off: connected === false }">
             <i class="dot"></i>{{ connected === true ? '在线' : connected === false ? '离线' : '连接中' }}
           </span>
-          <button v-if="tab === 'chat'" class="ghost topbar-clear" @click="clearChat">清空对话</button>
+          <button v-if="tab === 'chat'" class="ghost topbar-clear" :disabled="chatSending" @click="startNewChat">新对话</button>
         </div>
       </header>
 
@@ -366,6 +505,8 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
     <QuestionBankView v-if="tab === 'bank'" :user="currentUser" />
     <ExamView v-if="tab === 'exam'" />
     <AdminView v-if="tab === 'admin' && isAdmin" :user="currentUser" @cancel-own="openCancelModal" />
+    <PersonalView v-if="tab === 'profile'" />
+    <AccountView v-if="tab === 'account'" :user="currentUser" @open-password="openPwdModal" @cancel-account="openCancelModal" />
 
     <footer v-show="tab === 'chat'" class="inputbar">
       <button class="icon-btn" title="上传课程资料（PDF / Word / PPT / TXT / MD）" :disabled="uploading" @click="triggerUpload">
@@ -469,6 +610,14 @@ body {
 .brand-text { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
 .brand-text b { font-size: 14.5px; font-weight: 700; color: #0d0d0d; }
 .brand-text small { font-size: 10px; color: #8f8f8f; letter-spacing: 0.04em; margin-top: 2px; }
+.new-chat-btn {
+  display: flex; align-items: center; gap: 8px; width: 100%; height: 40px; padding: 0 11px;
+  margin-bottom: 14px; border: 1px solid #e5e5e5; border-radius: 11px; background: #fff;
+  color: #0d0d0d; font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.new-chat-btn:hover:not(:disabled) { background: #ececec; border-color: #dedede; }
+.new-chat-btn:disabled { opacity: 0.5; cursor: wait; }
 .side-section { padding: 0 10px 6px; font-size: 11px; font-weight: 600; color: #8f8f8f; letter-spacing: 0.03em; }
 .tabs.side-nav { display: flex; flex-direction: column; gap: 2px; background: transparent; padding: 0; border-radius: 0; }
 .tab.side-tab {
@@ -484,16 +633,41 @@ body {
 .tab.side-tab:hover { background: #ececec; color: #0d0d0d; }
 .tab.side-tab.active { background: #ececec; color: #0d0d0d; font-weight: 600; box-shadow: none; }
 .tab.side-tab.active svg { color: #0d0d0d; }
+.chat-history { flex: 1; min-height: 0; display: flex; flex-direction: column; margin-top: 15px; overflow: hidden; }
+.chat-history-head { display: flex; align-items: flex-start; justify-content: space-between; padding-right: 8px; }
+.chat-count { margin-top: 1px; font-size: 10px; color: #8f8f8f; background: #ececec; padding: 1px 6px; border-radius: 999px; }
+.chat-history-empty { font-size: 11.5px; line-height: 1.75; color: #9a9a9a; padding: 10px 10px; }
+.chat-list { flex: 1; min-height: 0; overflow-y: auto; list-style: none; margin: 0; padding: 0 2px 2px; display: flex; flex-direction: column; gap: 2px; }
+.chat-item { display: flex; align-items: center; border-radius: 9px; }
+.chat-item:hover, .chat-item.active { background: #ececec; }
+.chat-open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; height: 35px; padding: 0 9px; border: 0; background: transparent; color: #0d0d0d; font-family: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
+.chat-open svg { flex: none; color: #6b6b6b; }
+.chat-open:disabled { opacity: 0.55; cursor: not-allowed; }
+.chat-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-del { flex: none; width: 26px; height: 26px; margin-right: 3px; display: grid; place-items: center; border: 0; border-radius: 7px; background: transparent; color: #8f8f8f; cursor: pointer; opacity: 0; transition: opacity 0.12s, background 0.12s; }
+.chat-item:hover .chat-del, .chat-item.active .chat-del { opacity: 1; }
+.chat-del:hover { background: #dedede; color: #b91c1c; }
+.chat-del:disabled { cursor: not-allowed; }
 .side-spacer { flex: 1; min-height: 12px; }
-.side-footer { border-top: 1px solid #ececec; margin-top: 10px; padding-top: 11px; }
-.side-footer .side-section { padding-bottom: 5px; }
-.user-chip { display: flex; align-items: center; gap: 9px; padding: 7px 8px; border-radius: 10px; background: transparent; border: 0; margin: 0; min-width: 0; }
-.user-chip:hover { background: #ececec; }
+.side-footer { position: relative; border-top: 1px solid #ececec; margin-top: 10px; padding-top: 9px; }
+.user-area { position: relative; }
+.user-menu-backdrop { position: fixed; inset: 0; z-index: 95; background: transparent; }
+.user-menu { position: absolute; z-index: 120; left: 0; right: 0; bottom: calc(100% + 8px); padding: 6px; background: #fff; border: 1px solid #e6e6e6; border-radius: 14px; box-shadow: 0 14px 38px rgba(0, 0, 0, 0.14); }
+.user-menu-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 10px; border: 0; border-radius: 9px; background: transparent; color: #0d0d0d; font-family: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.user-menu-item svg { flex: none; color: #5d5d5d; }
+.user-menu-item:hover { background: #f4f4f4; }
+.user-menu-item.danger { color: #b91c1c; }
+.user-menu-item.danger svg { color: #b91c1c; }
+.user-menu-item.danger:hover { background: #fef2f2; }
+.user-menu-divider { height: 1px; margin: 4px 8px; background: #efefef; }
+.user-chip { display: flex; align-items: center; gap: 9px; width: 100%; padding: 7px 8px; border-radius: 10px; background: transparent; border: 0; margin: 0; min-width: 0; font-family: inherit; text-align: left; cursor: pointer; }
+.user-chip:hover, .user-chip.open { background: #ececec; }
+.user-chevron { flex: none; margin-left: auto; color: #8f8f8f; transition: transform 0.15s; }
+.user-chip.open .user-chevron { transform: rotate(180deg); }
 .user-ava { width: 31px; height: 31px; flex: none; border-radius: 50%; display: grid; place-items: center; background: #10a37f; color: #fff; font-size: 12px; font-weight: 700; }
 .user-meta { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
-.user-meta b { font-size: 12.5px; color: #0d0d0d; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user-meta b { font-size: 12.5px; color: #0d0d0d; max-width: 155px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user-meta small { font-size: 10.5px; color: #737373; }
-.side-utils { display: flex; gap: 3px; margin-top: 4px; flex-wrap: wrap; }
 .ghost {
   border: 0; background: transparent; color: #5d5d5d;
   font-family: inherit; font-size: 12px; cursor: pointer; padding: 6px 8px; border-radius: 8px;
@@ -501,9 +675,6 @@ body {
 }
 .ghost:hover { background: #ececec; color: #0d0d0d; }
 .ghost:disabled { opacity: 0.5; cursor: not-allowed; }
-.side-util { flex: 1; min-width: 58px; padding: 6px 4px; text-align: center; font-size: 11.5px; }
-.side-util.cancel-account-btn { color: #b45309; }
-.side-util.cancel-account-btn:hover { color: #92400e; background: #fef3c7; }
 
 .main-col { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; background: #fff; }
 
