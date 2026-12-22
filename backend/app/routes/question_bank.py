@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import uuid
 from pathlib import Path
@@ -14,6 +15,7 @@ from app.auth import current_user, require_admin
 from app.config import get_settings
 from app.question_bank_store import IMAGE_TARGETS, get_question_bank_store
 from app.question_importer import import_question_pair
+from app.redis_cache import cache_namespace, get_redis_cache
 
 router = APIRouter()
 
@@ -97,12 +99,27 @@ def _read_pdf(file: UploadFile, label: str) -> bytes:
 @router.get("/question-bank/stats")
 def question_bank_stats() -> dict:
     store = get_question_bank_store()
-    return {"stats": store.get_stats(), "sources": store.list_sources()}
+    cache = get_redis_cache()
+    cache_key = f"{cache_namespace()}:qb:v1:{store.cache_version()}:stats"
+    cached = cache.get_json(cache_key)
+    if isinstance(cached, dict) and "stats" in cached and "sources" in cached:
+        return cached
+    data = {"stats": store.get_stats(), "sources": store.list_sources()}
+    cache.set_json(cache_key, data, get_settings().redis_cache_ttl_seconds)
+    return data
 
 
 @router.get("/question-bank/sources")
 def question_bank_sources() -> dict:
-    return {"sources": get_question_bank_store().list_sources()}
+    store = get_question_bank_store()
+    cache = get_redis_cache()
+    cache_key = f"{cache_namespace()}:qb:v1:{store.cache_version()}:sources"
+    cached = cache.get_json(cache_key)
+    if isinstance(cached, dict) and "sources" in cached:
+        return cached
+    data = {"sources": store.list_sources()}
+    cache.set_json(cache_key, data, get_settings().redis_cache_ttl_seconds)
+    return data
 
 
 @router.get("/question-bank/questions")
@@ -118,6 +135,17 @@ def question_bank_questions(
 ) -> dict:
     user = current_user(request)
     store = get_question_bank_store()
+    cache = get_redis_cache()
+    role = "admin" if user.get("role") == "admin" else "user"
+    params = {
+        "part_code": part_code or None, "chapter": chapter or None, "search": search or None,
+        "source_id": source_id or None, "needs_review": needs_review, "page": page, "page_size": page_size,
+    }
+    params_hash = hashlib.sha1(json.dumps(params, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    cache_key = f"{cache_namespace()}:qb:v1:{store.cache_version()}:list:{role}:{params_hash}"
+    cached = cache.get_json(cache_key)
+    if isinstance(cached, dict) and "items" in cached and "total" in cached:
+        return cached
     result = store.list_questions(
         part_code=part_code or None,
         chapter_uid=chapter or None,
@@ -138,15 +166,24 @@ def question_bank_questions(
     else:
         for item in result.get("items", []):
             item["answer_hidden"] = False
+    cache.set_json(cache_key, result, get_settings().redis_cache_ttl_seconds)
     return result
 
 
 @router.get("/question-bank/questions/{question_id}")
 def question_bank_question_detail(question_id: str) -> dict:
-    q = get_question_bank_store().get_question(question_id)
+    store = get_question_bank_store()
+    cache = get_redis_cache()
+    cache_key = f"{cache_namespace()}:qb:v1:{store.cache_version()}:detail:{question_id}"
+    cached = cache.get_json(cache_key)
+    if isinstance(cached, dict) and "question" in cached:
+        return cached
+    q = store.get_question(question_id)
     if not q:
         raise HTTPException(status_code=404, detail="题目不存在")
-    return {"question": q}
+    data = {"question": q}
+    cache.set_json(cache_key, data, get_settings().redis_cache_ttl_seconds)
+    return data
 
 
 @router.post("/question-bank/questions")

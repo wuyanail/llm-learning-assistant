@@ -38,6 +38,15 @@ class Settings(BaseSettings):
     embedding_price_per_million: float = 0.0
     cost_currency: str = "¥"
 
+    # 可选 Redis L2 缓存：自动探测本机 Redis；不可用时回退 SQLite，冷却后自动重试（热启动）
+    redis_enabled: bool = True
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    redis_connect_timeout_seconds: float = 0.35
+    redis_retry_cooldown_seconds: float = 15.0
+    redis_cache_ttl_seconds: int = 300
+    redis_explain_ttl_seconds: int = 21600
+    redis_key_namespace: str = "llm"
+
     # 账号与权限（登录默认开启；测试/本地演示可设 AUTH_REQUIRED=false 跳过登录）
     auth_required: bool = True
     admin_username: str = "admin"

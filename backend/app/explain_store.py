@@ -10,6 +10,11 @@ from functools import lru_cache
 from pathlib import Path
 
 from app.config import get_settings
+from app.redis_cache import cache_namespace, get_redis_cache
+
+
+def _cache_key(node_id: str) -> str:
+    return f"{cache_namespace()}:explain:v1:{node_id}"
 
 
 class ExplainStore:
@@ -46,6 +51,11 @@ class ExplainStore:
             )
 
     def get(self, node_id: str) -> dict | None:
+        cache = get_redis_cache()
+        cache_key = _cache_key(node_id)
+        cached = cache.get_json(cache_key)
+        if isinstance(cached, dict) and cached.get("node_id") == node_id and cached.get("explanation"):
+            return cached
         with self._lock, self._conn() as conn:
             row = conn.execute(
                 "SELECT node_id, signature, content, mode, char_count, created_at "
@@ -60,6 +70,7 @@ class ExplainStore:
             except json.JSONDecodeError:
                 return None
             data.pop("content", None)
+            cache.set_json(cache_key, data, get_settings().redis_explain_ttl_seconds)
             return data
 
     def save(self, node_id: str, signature: str, explanation: dict) -> dict:
@@ -73,7 +84,7 @@ class ExplainStore:
                 "VALUES (?,?,?,?,?,?)",
                 (node_id, signature, payload, mode, char_count, created_at),
             )
-        return {
+        data = {
             "node_id": node_id,
             "signature": signature,
             "explanation": explanation,
@@ -81,10 +92,13 @@ class ExplainStore:
             "char_count": char_count,
             "created_at": created_at,
         }
+        get_redis_cache().set_json(_cache_key(node_id), data, get_settings().redis_explain_ttl_seconds)
+        return data
 
     def delete(self, node_id: str) -> None:
         with self._lock, self._conn() as conn:
             conn.execute("DELETE FROM explanations WHERE node_id = ?", (node_id,))
+        get_redis_cache().delete(_cache_key(node_id))
 
 
 @lru_cache

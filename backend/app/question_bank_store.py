@@ -136,6 +136,24 @@ class QuestionBankStore:
             conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_qb_unique ON questions(source_id, chapter_uid, number)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_qimg_question ON question_images(question_id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_qimg_target ON question_images(question_id, target)")
+            # Redis 缓存版本：任意题库数据写入都会通过触发器自增版本，
+            # 读接口缓存 key 含版本号，因此管理员新增/编辑/审核/图片变更后自动失效，无需手工清理。
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS cache_state (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL DEFAULT 0)"
+            )
+            conn.execute("INSERT OR IGNORE INTO cache_state (id, version) VALUES (1, 0)")
+            for table in ("questions", "sources", "question_images", "question_submissions"):
+                for op in ("INSERT", "UPDATE", "DELETE"):
+                    conn.execute(
+                        f"CREATE TRIGGER IF NOT EXISTS trg_qbcache_{table}_{op.lower()} "
+                        f"AFTER {op} ON {table} BEGIN UPDATE cache_state SET version = version + 1 WHERE id = 1; END"
+                    )
+
+    def cache_version(self) -> int:
+        """题库缓存版本（SQLite 触发器在任意写操作后自增）。"""
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT version FROM cache_state WHERE id = 1").fetchone()
+            return int(row["version"]) if row else 0
 
     # ------------------------------------------------------------------ 来源
     def _row_source(self, row: sqlite3.Row) -> dict:
