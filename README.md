@@ -41,6 +41,8 @@ llm-learning-assistant/
 │   │   ├── usage_store.py   # 平台调用量与成本统计（usage.sqlite3：场景/用户/token/耗时/估算成本）
 │   │   ├── redis_cache.py   # 可选 Redis L2 缓存（标准库 RESP 客户端；自动探测/熔断冷却/不可用回退）
 │   │   ├── qa_cache_store.py # AI 回答缓存（相似提问复用；SQLite + 可选 Redis L2；历史/资料指纹隔离）
+│   │   ├── job_store.py     # 后台任务中心（SQLite 任务状态、线程池执行、中断恢复）
+│   │   ├── job_handlers.py  # 后台任务处理器（文档/图谱/题库耗时解析、向量化、AI 整理）
 │   │   ├── explainer.py     # AI 简约图文讲解生成（模型技能规范 + 1000 字硬上限）
 │   │   ├── explain_store.py # 图文讲解缓存（签名失效判定）
 │   │   ├── exam_generator.py# 模拟考试组卷（时长题量规则、AI 分批命题、模板回退）
@@ -67,6 +69,7 @@ llm-learning-assistant/
 │   ├── monitoring_smoke_test.py # 平台监控与成本统计：超级管理员权限/聚合/真实调用层记录测试
 │   ├── redis_cache_smoke_test.py # Redis 缓存：不可用回退/热启动/题库与 AI 讲解缓存/自动失效测试
 │   ├── qa_response_cache_smoke_test.py # AI 回答缓存：跨用户复用/相似问题/历史隔离/流式缓存测试
+│   ├── async_upload_jobs_smoke_test.py # 异步上传/解析后台任务：立即返回、并发排队、用户隔离、失败与恢复测试
 │   └── run.py               # 启动入口（自动检测端口占用，支持 --restart）
 ├── frontend/                # Vue 3 + Vite 前端
 │   ├── src/App.vue          # ChatGPT 风格左侧导航栏（新对话 / 最近对话列表 / 个人信息 / 账号菜单）+ 全宽内容区 + 聊天界面
@@ -243,6 +246,25 @@ REDIS_KEY_NAMESPACE=llm
   设为 `QA_CACHE_ENABLED=false` 可关闭；阈值越高越保守（仅在几乎完全相近时复用）。
 - **已验证**：`qa_response_cache_smoke_test.py` 覆盖规范化/相似度、跨用户只调用一次模型、历史不同不复用、相同历史可复用、流式缓存命中、模型/资料/历史隔离；另用真实 Redis + 真实 DeepSeek 验证 Alice 首次提问新增 1 次 API 调用，Bob 等价问法非流式与流式都命中缓存且监控调用量保持不变。
 
+## 异步上传与后台任务
+
+长耗时上传解析已从请求线程迁移到后台任务中心（`backend/app/job_store.py` + `job_handlers.py`），页面不再等待解析完成：
+
+- **异步提交接口（返回 202 + `job_id`）**：
+  - `POST /api/documents/upload-async`：`file`；后台执行文本抽取 → 分段 → 向量化 → 写入资料知识库；任务完成结果 `{filename, chunks}`。
+  - `POST /api/graph/upload-async`：`file`、`directory_id`、`use_ai`、`add_to_kb`；后台解析 → 可选写入资料知识库 → 抽取/合并知识点与关系；结果含 `directory_id/mode/created_nodes/created_edges/duplicate_nodes/uploaded` 摘要。
+  - `POST /api/graph/extract-async`：JSON `{source, directory_id}`；从已有资料后台抽取图谱。
+  - `POST /api/question-bank/import-async`（管理员）：`question_pdf`、`solution_pdf`、`title`、`use_ai`；后台解析题目/解析 PDF 对并入库；完成后任务 `result` 含 `duplicate/message/source/report/stats`。
+  - 原同步接口 `/api/documents/upload`、`/api/graph/upload`、`/api/graph/extract`、`/api/question-bank/import` 保留，供旧客户端/测试兼容；页面使用异步接口。
+- **任务查询**：`GET /api/jobs?kind=&limit=` 返回当前登录用户最近任务（按创建时间倒序，默认 50、最多 100）；`GET /api/jobs/{job_id}` 查询单个任务（只能查自己的任务，其他用户 404）。公共任务字段：`id/kind/kind_label/title/status/status_label/progress/message/result/error/created_at/started_at/finished_at/updated_at`；`status` 为 `queued/running/succeeded/failed`。
+- **任务执行与恢复**：`ThreadPoolExecutor(max_workers=JOB_MAX_WORKERS)` 默认 2 并发，其余任务排队；原请求只做文件大小/类型/权限校验和落盘，耗时处理在后台执行，因此可连续选择下一批文件。任务状态存于 `jobs.sqlite3`；后端启动时通过 `get_job_store()` 把上次中断的 `queued/running` 任务标记为 `failed`（「服务重启，后台任务已中断，请重新上传文件」）。任务只对创建用户可见；后台执行仍用 `usage_user_scope` 绑定发起用户，LLM/向量化用量照常归因到用户。
+- **前端交互**：
+  - 顶部新增「**后台任务**」按钮与任务面板，所有页面共享：显示任务类型、文件名、状态、进度条、错误原因；轮询间隔 1.5 秒。上传后按钮不会再被「解析中」禁用，聊天可继续发送，可切换任意页面或继续选下一批文件。
+  - 聊天页资料上传可**一次多选**多个文件、逐份快速提交到队列；系统消息会先显示「已提交后台解析」，任务完成/失败后自动回写「已上传…拆分为 N 个片段」或失败原因。
+  - 知识图谱页「上传资料」支持一次多选；提交后立即出现后台任务条，不必等待；任务完成自动刷新当前目录图谱并显示新增知识点/关系摘要（失败任务显示原因）。「从资料抽取」同样改为后台任务。
+  - 题目仓库上传题目册+解析册后点击「提交后台识别入库」立即返回，文件选择框清空可继续选择下一批；后台任务面板显示进度，完成时自动刷新题库统计/题目列表并显示导入报告（不会重置当前浏览筛选）；失败显示错误原因。旧页面同步进度提示改为「提交中」。
+- **已验证**：`async_upload_jobs_smoke_test.py` 覆盖：提交 202 在 0.02 秒返回、后台慢任务 1.1 秒期间接口/Mock 可继续响应且任务为 running、文档/图谱/图谱抽取/题库导入成功路径、题库失败任务可读错误、普通用户不能调用题库异步导入、跨用户任务 404、重启把中断任务标失败。另在独立临时后端用真实浏览器端到端验证：一次选两份资料上传并立即切到图谱；图谱两份文件后台完成自动刷新出 5 个知识点；题库 1000 题 PDF 对提交后切到对话再回来，任务完成并自动刷新为 1576 题；顶栏任务中心显示 7 个任务；测试不写入真实数据。
+
 ## 账号、角色与权限
 
 系统默认开启登录（除 `/health`、登录、当前登录态查询等少数公开接口外，所有 `/api/*` 都需要登录）：
@@ -256,6 +278,7 @@ REDIS_KEY_NAMESPACE=llm
 - **多聊天保存（类比 ChatGPT）**：每个登录用户可保存多个聊天，聊天数据存放在 `backend/data/store/chats.sqlite3`，按用户隔离（其他用户无法查看/追加/删除）。点击「新对话」或顶栏「新对话」开始一段空白聊天；发送第一条消息时自动创建会话并以首条提问自动生成标题（如「请解释一下什么是进程？」），之后每次用户/助手消息及引用来源都会保存；左侧「最近对话」列出历史聊天（最新在前），点击可切换恢复完整消息，hover/当前项可点删除按钮删除一段聊天。刷新页面或退出重新登录后聊天列表与消息仍然保留；删除用户时同步清理其全部聊天记录。
 - **可选 Redis 缓存（热启动，自动回退 SQLite）**：默认开启，自动探测 `127.0.0.1:6379`；主机没有安装/没有启动 Redis 时，首次探测失败后按冷却时间（默认 15 秒）跳过 Redis、继续用 SQLite，业务完全不受影响；如果 Redis 之后才启动，下一个冷却周期后会自动接入，无需重启后端（热启动）；Redis 运行中断也会自动回退。健康检查 `GET /health` 的 `redis_cache: {enabled, available}` 可查看当前状态。项目用标准库 socket 实现最小 RESP 客户端，**不需要额外安装 Python redis 包**；支持 `REDIS_URL=redis://[:密码@]host:port/db` 或 `rediss://`。缓存接入 AI 图文讲解与题库读取，详见下方「可选 Redis 缓存」。
 - **AI 回答缓存（相似提问复用，降低 API 调用量）**：对话问答会缓存真实大模型成功回答，后续不同用户提出相同/相似问题（统一全半角、大小写、标点、礼貌词、常见同义表达）可直接复用，命中时不调用外部 API；匹配范围必须一致（模型、参考资料指纹、对话历史指纹）；无历史可跨用户共享，有历史时仅相同历史命中，避免串答案。SQLite 持久化 + Redis L2 可选；默认 TTL 14 天，阈值 0.92。详见下方「AI 回答缓存」。
+- **异步上传/解析（后台任务，不阻塞操作）**：聊天页上传课程资料、知识图谱页上传资料/从资料抽取、题目仓库上传题目册+解析册 PDF，均改为**先上传文件、立即返回后台任务**；耗时的文本抽取、分段、向量化、AI 识别/抽取、题目配对与 AI 整理在后台线程池执行。用户可以立即继续对话/浏览/切换页面/编辑，或选择下一批文件提交（任务自动排队，默认 `JOB_MAX_WORKERS=2` 并发）。顶栏「后台任务」展示所有页面共享的任务列表、状态、进度、失败原因与历史；任务状态持久化在 `backend/data/store/jobs.sqlite3`，刷新页面后仍可查询最近任务，服务重启中断的排队/运行任务会标为失败并提示重新上传。**原有同步接口保留兼容**（测试/脚本用），页面使用 `/api/*-async` 新接口与 `/api/jobs` 查询。详见下方「异步上传与后台任务」。
 - **通用 AI 对话（不再只能检索 PDF）**：对话页已改为正常的通用 AI 助手，可进行日常交流，也可回答计算机、数学、自然科学、人文通识等任何问题，**没有上传资料、资料库为空或资料未提及问题时也会直接由模型用通用知识回答**（不再返回「知识库为空，请先上传课程资料」或「资料不足以回答」）。已上传的资料仍会自动检索并作为**可选参考资料**：与问题相关时模型优先参考并在回答中标注来源编号（如 `[来源1]`）；资料无关或不足时，提示词明确要求忽略资料、直接用通用知识正常回答。多轮对话会把**当前聊天最近最多 12 条历史消息**（仅用户/助手文本，过滤系统提示与失败提示）传给模型，支持连续追问与上下文记忆。界面只显示回答中**真正出现 `[来源N]` 引用**的 PDF 来源；普通对话未引用资料时不再挂着无关资料标签（流式结束时后端会补发筛选后的来源，保存到聊天的 sources 也一致）。未配置 `LLM_API_KEY` 或 `LLM_MOCK=true` 时仍走模拟回答用于测试/无额度环境。
 - **平台监控与成本统计（仅最高管理员可见）**：侧栏的「**监控与成本**」导航、对应页面和 `GET /api/admin/monitoring` 接口都**只对唯一初始超级管理员**（`is_super_admin=true`）开放；普通管理员、普通用户看不到入口，直接请求接口返回 403。统计范围是所有**真实外部 API 调用**（未配置真实接口时的模拟回答不计调用量）：AI 对话、模拟考试组卷、主观题评阅、知识点 AI 讲解、知识图谱抽取、题库 AI 整理、向量化；不保存提示词或回答内容，只记录元数据。详见下方「监控与成本统计」。
 - **系统知识图谱（所有用户可见）**：升级前已有的所有图谱目录、节点、关系自动迁移为「系统图谱」（`owner_id=''`，`share_status='approved'`），所有登录用户可浏览、搜索、查看 AI 讲解并用于组卷；**仅管理员可修改**（上传/抽取、增删改节点关系、重命名/清空/删除系统目录）。普通用户在系统图谱上看到只读提示，写操作按钮禁用，后端返回 403。
@@ -496,6 +519,12 @@ REDIS_KEY_NAMESPACE=llm
 | GET | `/api/question-bank/images/{id}` | 读取题目图片附件（inline，可在 img 标签直接引用） |
 | DELETE | `/api/question-bank/images/{id}` | 管理员：删除某张题目图片并重新计算题目完整性 |
 | POST | `/api/question-bank/import` | 管理员： 上传题库 PDF 对（multipart：`question_pdf`、`solution_pdf`、可选 `title`、`use_ai=true/false`）。本地规则解析并配对，AI 仅批量整理异常题；返回来源、解析报告与最新统计；相同 PDF 对重复上传返回 `duplicate: true` |
+| POST | `/api/documents/upload-async` | 异步资料上传（multipart `file`）：校验并落盘后立即返回 `202 {job, job_id, status, message}`；后台解析文本/分段/向量化/写知识库，完成后在任务 `result` 返回 `{filename, chunks}` |
+| POST | `/api/graph/upload-async` | 异步图谱上传（multipart `file`、`directory_id`、`use_ai`、`add_to_kb`）：立即返回 202 任务；后台解析、可选写资料库、抽取并合并知识点；`result` 返回 `directory_id/mode/created_nodes/created_edges/duplicate_nodes/uploaded` 摘要 |
+| POST | `/api/graph/extract-async` | 异步从资料抽取图谱（JSON：`{source, directory_id}`）；立即返回 202 任务，完成后 `result` 返回合并摘要 |
+| POST | `/api/question-bank/import-async` | 管理员：异步题库 PDF 对导入（multipart：`question_pdf`、`solution_pdf`、可选 `title`、`use_ai`）；立即返回 202 任务；完成时 `result` 含 `duplicate/message/source/report/stats` |
+| GET | `/api/jobs?kind=&limit=` | 当前登录用户的后台任务列表（最近 50/100 条，按时间倒序）；支持按 `kind` 过滤。只返回自己的任务 |
+| GET | `/api/jobs/{job_id}` | 查询单个后台任务状态/进度/结果/错误（只能查自己的任务，否则 404）；`status`: `queued/running/succeeded/failed` |
 | DELETE | `/api/question-bank/sources/{id}` | 删除一个题库来源及其题目（不删除用户原始 PDF；AI 缓存保留以便复用） |
 | GET | `/docs` | Swagger 接口文档 |
 

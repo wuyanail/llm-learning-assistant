@@ -1,9 +1,10 @@
 <script setup>
 import { ref, reactive, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import {
-  health, askStream, upload, getAuthMe, logoutAccount, changeOwnPassword, cancelOwnAccount,
+  health, askStream, uploadDocumentAsync, getAuthMe, logoutAccount, changeOwnPassword, cancelOwnAccount,
   listChats, createChat, getChat, appendChatMessage, deleteChat,
 } from './api'
+import { jobState, activeJobs, startJobPolling, stopJobPolling, refreshJobs, addLocalJob, isJobActive } from './jobs'
 import AuthView from './components/AuthView.vue'
 import AdminView from './components/AdminView.vue'
 import AccountView from './components/AccountView.vue'
@@ -37,7 +38,8 @@ const cancelBusy = ref(false)
 
 const messages = ref([]) // { id, role: 'user'|'assistant'|'system'|'typing', content, sources?, time }
 const input = ref('')
-const uploading = ref(false)
+const jobPanelOpen = ref(false)
+const chatUploadMessages = new Map()
 const connected = ref(null) // null=检测中, true, false
 const chatEl = ref(null)
 const fileInput = ref(null)
@@ -54,7 +56,7 @@ function selectTab(next) {
   userMenuOpen.value = false
 }
 
-watch(tab, () => { sidebarOpen.value = false; userMenuOpen.value = false })
+watch(tab, () => { sidebarOpen.value = false; userMenuOpen.value = false; jobPanelOpen.value = false })
 
 function now() {
   return new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
@@ -89,26 +91,65 @@ function triggerUpload() {
   fileInput.value && fileInput.value.click()
 }
 
-async function onUpload(ev) {
-  const f = ev.target.files[0]
-  ev.target.value = ''
-  if (!f) return
-  uploading.value = true
-  push('system', `⏳ 正在上传「${f.name}」…`)
+async function submitUploadFile(f) {
+  const mid = ++msgId
+  messages.value.push({ id: mid, role: 'system', content: `⏳ 正在提交「${f.name}」到后台…`, sources: [], time: now() })
+  scrollToBottom()
   try {
-    const r = await upload(f)
-    messages.value[messages.value.length - 1].content = `📄 已上传「${r.data.filename}」，拆分为 ${r.data.chunks} 个片段`
+    const r = await uploadDocumentAsync(f)
+    const job = r.data.job || {}
+    if (job.id) {
+      addLocalJob(job)
+      chatUploadMessages.set(job.id, mid)
+    }
+    const msg = messages.value.find((m) => m.id === mid)
+    if (msg) msg.content = `⏳ 已提交后台解析：「${f.name}」— 可继续提问、切换页面或上传下一批文件`
+    refreshJobs()
   } catch (e) {
-    messages.value[messages.value.length - 1].content = `⚠️ 上传失败：${e.response?.data?.detail || e.message}`
+    const msg = messages.value.find((m) => m.id === mid)
+    if (msg) msg.content = `⚠️ 上传失败：「${f.name}」：${e.response?.data?.detail || e.message}`
   } finally {
-    uploading.value = false
     scrollToBottom()
   }
 }
 
+async function onUpload(ev) {
+  const files = [...(ev.target.files || [])]
+  ev.target.value = ''
+  if (!files.length) return
+  // 逐份快速提交到后台队列（只上传文件、不等待解析）；可连续选择下一批
+  for (const f of files) await submitUploadFile(f)
+}
+
+// 文档后台任务状态回写到聊天中的系统提示
+watch(() => jobState.jobs, (jobs) => {
+  for (const job of jobs) {
+    if (job.kind !== 'documents_upload' || isJobActive(job)) continue
+    const mid = chatUploadMessages.get(job.id)
+    if (!mid) continue
+    chatUploadMessages.delete(job.id)
+    const msg = messages.value.find((m) => m.id === mid)
+    if (!msg) continue
+    if (job.status === 'succeeded') {
+      msg.content = `📄 已上传「${job.title}」：后台解析完成，拆分为 ${job.result?.chunks ?? 0} 个片段`
+    } else if (job.status === 'failed') {
+      msg.content = `⚠️ 上传失败「${job.title}」：${job.error || '请重试'}`
+    }
+    scrollToBottom()
+  }
+}, { deep: true })
+
+watch(currentUser, (u) => {
+  if (u) startJobPolling()
+  else {
+    stopJobPolling()
+    chatUploadMessages.clear()
+  }
+}, { immediate: true })
+
 async function send() {
   const q = input.value.trim()
-  if (!q || uploading.value || chatSending.value) return
+  if (!q || chatSending.value) return
   chatSending.value = true
   try {
     let chatId = activeChatId.value
@@ -360,7 +401,10 @@ onMounted(async () => {
   window.addEventListener('llm-auth-expired', handleAuthExpired)
   await Promise.all([loadAuth(), checkHealth()])
 })
-onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthExpired))
+onBeforeUnmount(() => {
+  window.removeEventListener('llm-auth-expired', handleAuthExpired)
+  stopJobPolling()
+})
 </script>
 
 <template>
@@ -479,6 +523,27 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
           </div>
         </div>
         <div class="topbar-right">
+          <div class="job-center">
+            <button class="job-center-btn" :class="{ active: activeJobs.length }" :aria-expanded="jobPanelOpen" title="后台任务（解析/抽取在后台进行，可继续操作）" @click="jobPanelOpen = !jobPanelOpen">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
+              <span>后台任务</span>
+              <em v-if="activeJobs.length">{{ activeJobs.length }}</em>
+            </button>
+            <div v-if="jobPanelOpen" class="job-panel">
+              <div class="job-panel-head"><strong>后台任务</strong><span>处理中也可自由操作或上传下一批</span></div>
+              <div v-if="!jobState.jobs.length" class="job-empty">{{ jobState.loading ? '正在加载…' : '暂无后台任务' }}</div>
+              <div v-else class="job-list">
+                <div v-for="job in jobState.jobs.slice(0, 15)" :key="job.id" class="job-row" :class="job.status">
+                  <div class="job-row-top"><span class="job-kind">{{ job.kind_label }}</span><span class="job-status">{{ job.status_label }}</span></div>
+                  <div class="job-title" :title="job.title">{{ job.title }}</div>
+                  <div class="job-msg">{{ job.status === 'failed' ? job.error : job.message }}</div>
+                  <div v-if="isJobActive(job)" class="job-progress"><i :style="{ width: Math.max(3, job.progress || 0) + '%' }"></i></div>
+                </div>
+              </div>
+              <div v-if="jobState.error" class="job-error">{{ jobState.error }}</div>
+              <div class="job-panel-foot">自动刷新 · 刷新页面后仍可查询最近任务</div>
+            </div>
+          </div>
           <span class="status" :class="{ on: connected === true, off: connected === false }">
             <i class="dot"></i>{{ connected === true ? '在线' : connected === false ? '离线' : '连接中' }}
           </span>
@@ -526,10 +591,10 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
     <AccountView v-if="tab === 'account'" :user="currentUser" @open-password="openPwdModal" @cancel-account="openCancelModal" />
 
     <footer v-show="tab === 'chat'" class="inputbar">
-      <button class="icon-btn" title="上传课程资料（PDF / Word / PPT / TXT / MD）" :disabled="uploading" @click="triggerUpload">
+      <button class="icon-btn" title="上传课程资料（PDF / Word / PPT / TXT / MD，后台解析，可连续上传）" @click="triggerUpload">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
       </button>
-      <input ref="fileInput" type="file" accept=".pdf,.docx,.pptx,.txt,.md,.markdown" hidden @change="onUpload" />
+      <input ref="fileInput" type="file" multiple accept=".pdf,.docx,.pptx,.txt,.md,.markdown" hidden @change="onUpload" />
       <div class="input-area">
         <textarea
           v-model="input"
@@ -539,7 +604,7 @@ onBeforeUnmount(() => window.removeEventListener('llm-auth-expired', handleAuthE
           @keydown="onKeydown"
         ></textarea>
       </div>
-      <button class="send-btn" title="发送" :disabled="uploading" @click="send">
+      <button class="send-btn" title="发送" @click="send">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
       </button>
     </footer>
@@ -722,6 +787,34 @@ body {
 .status.off { color: #b91c1c; background: #fef2f2; }
 .status.off .dot { background: #dc2626; }
 .topbar-clear { font-size: 12px; color: #5d5d5d; }
+.topbar { position: relative; z-index: 40; }
+.job-center { position: relative; }
+.job-center-btn { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border: 1px solid #e5e5e5; border-radius: 9px; background: #fff; color: #5d5d5d; font-family: inherit; font-size: 11.5px; cursor: pointer; white-space: nowrap; }
+.job-center-btn:hover { background: #f7f7f8; color: #0d0d0d; }
+.job-center-btn.active { border-color: #a7f3d0; background: #ecfdf5; color: #047857; }
+.job-center-btn em { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 4px; box-sizing: border-box; border-radius: 999px; background: #0f766e; color: #fff; font-size: 10px; font-style: normal; font-weight: 700; }
+.job-panel { position: absolute; right: 0; top: calc(100% + 10px); width: 370px; max-width: calc(100vw - 24px); max-height: 470px; overflow-y: auto; padding: 12px; background: #fff; border: 1px solid #e5e5e5; border-radius: 14px; box-shadow: 0 18px 46px rgba(0, 0, 0, 0.16); z-index: 150; }
+.job-panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 2px 3px 9px; }
+.job-panel-head strong { font-size: 13px; color: #0d0d0d; }
+.job-panel-head span { font-size: 10px; color: #8f8f8f; }
+.job-empty { padding: 18px 6px; font-size: 12px; color: #8f8f8f; text-align: center; }
+.job-list { display: flex; flex-direction: column; gap: 7px; }
+.job-row { padding: 9px 10px; border: 1px solid #efefef; border-radius: 10px; background: #fafafa; }
+.job-row.succeeded { background: #f0fdf4; border-color: #dcfce7; }
+.job-row.failed { background: #fef2f2; border-color: #fee2e2; }
+.job-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.job-kind { font-size: 10px; color: #8f8f8f; }
+.job-status { font-size: 10px; font-weight: 600; color: #737373; }
+.job-row.running .job-status, .job-row.queued .job-status { color: #b45309; }
+.job-row.succeeded .job-status { color: #047857; }
+.job-row.failed .job-status { color: #b91c1c; }
+.job-title { margin-top: 3px; font-size: 12px; font-weight: 600; color: #0d0d0d; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-msg { margin-top: 3px; font-size: 10.5px; line-height: 1.5; color: #737373; word-break: break-word; }
+.job-row.failed .job-msg { color: #b91c1c; }
+.job-progress { height: 4px; margin-top: 7px; overflow: hidden; border-radius: 999px; background: #e8e8e8; }
+.job-progress i { display: block; height: 100%; border-radius: 999px; background: #14b8a6; transition: width 0.2s; }
+.job-panel-foot { padding: 9px 3px 1px; font-size: 10px; color: #a3a3a3; text-align: center; }
+.job-error { margin-top: 8px; font-size: 10.5px; color: #b91c1c; }
 
 .pwd-overlay { position: fixed; inset: 0; z-index: 160; display: flex; align-items: center; justify-content: center; padding: 20px; background: rgba(15, 23, 42, 0.45); }
 .pwd-modal { width: 390px; max-width: 100%; background: #fff; border-radius: 16px; padding: 20px 22px; box-shadow: 0 24px 60px rgba(15, 23, 42, 0.28); }
@@ -911,6 +1004,8 @@ body {
 @media (max-width: 520px) {
   .topbar-right .status { font-size: 0; gap: 0; padding: 6px 8px; }
   .topbar-clear { padding: 6px; font-size: 11.5px; }
+  .job-center-btn { padding: 0 7px; }
+  .job-center-btn span { display: none; }
   .bubble { max-width: 88%; }
 }
 </style>

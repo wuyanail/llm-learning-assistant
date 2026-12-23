@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     qa_cache_ttl_days: int = 14
     qa_cache_similarity_threshold: float = 0.92
 
+    # 后台上传/解析任务线程池并发数（任务排队不阻塞请求）
+    job_max_workers: int = 2
+
     # 账号与权限（登录默认开启；测试/本地演示可设 AUTH_REQUIRED=false 跳过登录）
     auth_required: bool = True
     admin_username: str = "admin"

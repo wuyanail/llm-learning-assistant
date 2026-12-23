@@ -1,11 +1,12 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
-  getQuestionBankStats, listQuestionBank, importQuestionBank, deleteQuestionBankSource,
+  getQuestionBankStats, listQuestionBank, importQuestionBankAsync, deleteQuestionBankSource,
   createQuestionBankQuestion, updateQuestionBankQuestion, uploadQuestionBankImage, deleteQuestionBankImage,
   getQuestionBankQuestion, submitQuestionBankQuestion, getMyQuestionBankSubmissions,
   setQuestionBankReview, clearQuestionBankReviews,
 } from '../api'
+import { jobState, refreshJobs, addLocalJob, isJobActive } from '../jobs'
 
 const props = defineProps({ user: { type: Object, default: null } })
 const isAdmin = computed(() => props.user?.role === 'admin')
@@ -43,6 +44,7 @@ const qInput = ref(null)
 const sInput = ref(null)
 const importing = ref(false)
 const importError = ref('')
+const importJobs = computed(() => jobState.jobs.filter((j) => j.kind === 'question_import').slice(0, 5))
 const lastMessage = ref('')
 const lastReport = ref(null)
 const lastDuplicate = ref(false)
@@ -207,46 +209,74 @@ async function handleImport() {
   if (titleInput.value.trim()) fd.append('title', titleInput.value.trim())
   fd.append('use_ai', useAi.value ? 'true' : 'false')
   try {
-    const r = await importQuestionBank(fd)
-    const src = r.data.source || {}
-    const rep = r.data.report || {}
-    lastDuplicate.value = !!r.data.duplicate
-    lastMessage.value = r.data.message || ''
-    lastSourceId.value = src.id || ''
-    lastReport.value = {
-      ...rep,
-      total_questions: src.total_questions ?? rep.total_questions ?? 0,
-      local_count: src.local_count ?? rep.local_count ?? 0,
-      ai_count: src.ai_count ?? rep.ai_count ?? 0,
-      ai_calls: src.ai_calls ?? rep.ai_calls ?? 0,
-      ai_cache_hits: src.ai_cache_hits ?? rep.ai_cache_hits ?? 0,
-      needs_review_count: src.needs_review_count ?? rep.needs_review_count ?? 0,
-    }
+    const r = await importQuestionBankAsync(fd)
+    const job = r.data.job || {}
+    if (job.id) addLocalJob(job)
     qFile.value = null
     sFile.value = null
     titleInput.value = ''
     if (qInput.value) qInput.value.value = ''
     if (sInput.value) sInput.value.value = ''
-    stats.value = r.data.stats || stats.value
-    try {
-      const sr = await getQuestionBankStats()
-      sources.value = sr.data.sources || []
-    } catch (e) { /* ignore */ }
-    // 新导入后回到全部题目第一页
-    filters.part = ''
-    filters.chapter = ''
-    filters.search = ''
-    onlyReview.value = false
-    page.value = 1
-    for (const k of Object.keys(expanded)) delete expanded[k]
-    await loadQuestions()
-    showToast(r.data.duplicate ? '该试卷已在题库中，无需重复导入' : '题目识别整理完成，已加入题库')
+    await refreshJobs()
+    showToast('已提交后台题目解析任务，可继续浏览题库、切换页面或选择下一批 PDF')
   } catch (e) {
-    importError.value = '导入失败：' + errMsg(e)
+    importError.value = '提交后台导入失败：' + errMsg(e)
   } finally {
     importing.value = false
   }
 }
+
+function applyImportResult(data) {
+  const src = data.source || {}
+  const rep = data.report || {}
+  lastDuplicate.value = !!data.duplicate
+  lastMessage.value = data.message || ''
+  lastSourceId.value = src.id || ''
+  lastReport.value = {
+    ...rep,
+    total_questions: src.total_questions ?? rep.total_questions ?? 0,
+    local_count: src.local_count ?? rep.local_count ?? 0,
+    ai_count: src.ai_count ?? rep.ai_count ?? 0,
+    ai_calls: src.ai_calls ?? rep.ai_calls ?? 0,
+    ai_cache_hits: src.ai_cache_hits ?? rep.ai_cache_hits ?? 0,
+    needs_review_count: src.needs_review_count ?? rep.needs_review_count ?? 0,
+  }
+  stats.value = data.stats || stats.value
+}
+
+async function refreshBankAfterImport() {
+  try {
+    const sr = await getQuestionBankStats()
+    stats.value = sr.data.stats || stats.value
+    sources.value = sr.data.sources || []
+  } catch (e) { /* 保持当前统计，任务结果仍可见 */ }
+  await loadQuestions()
+}
+
+const knownImportJobStatus = new Map()
+
+async function refreshAfterImportJobs(jobs) {
+  let needRefresh = false
+  for (const job of jobs) {
+    if (job.kind !== 'question_import') continue
+    const prev = knownImportJobStatus.get(job.id)
+    knownImportJobStatus.set(job.id, job.status)
+    if (!prev) continue
+    if (prev === job.status || isJobActive(job)) continue
+    if (job.status === 'succeeded') {
+      const res = job.result || {}
+      applyImportResult(res)
+      needRefresh = true
+      showToast(res.duplicate ? '后台导入完成：该试卷已在题库中，无需重复导入' : `后台题目导入完成：「${job.title}」已加入题库`)
+    } else if (job.status === 'failed') {
+      importError.value = '后台导入失败：' + (job.error || '请重试')
+      showToast(`后台题目导入失败：「${job.title}」`, 'err')
+    }
+  }
+  if (needRefresh) await refreshBankAfterImport()
+}
+
+watch(() => jobState.jobs, (jobs) => { refreshAfterImportJobs(jobs) }, { deep: true, immediate: true })
 
 // ------------------------------------------------------------ 筛选 / 分页 / 展开
 function changePart(code) {
@@ -635,7 +665,7 @@ onBeforeUnmount(() => {
       <div class="qb-hero">
         <div>
           <h2>题目仓库</h2>
-          <p>上传「题目册 PDF + 对应解析册 PDF」，自动按题号一一配对并整理为结构化题目；本地规则优先，AI 只整理极少数异常题。</p>
+          <p>上传「题目册 PDF + 对应解析册 PDF」，自动按题号一一配对并整理为结构化题目；本地规则优先，AI 只整理极少数异常题。解析在后台进行，提交后即可继续操作或选择下一批。</p>
         </div>
         <div class="hero-pills">
           <span class="hero-pill">PDF 题目 + 解析</span>
@@ -675,9 +705,9 @@ onBeforeUnmount(() => {
           <div class="card-head">
             <div>
               <h3>上传题目与解析</h3>
-              <p>请同时选择对应的两份 PDF：题目册（含题干、选项）与解析册（含答案、解析）。</p>
+              <p>请同时选择对应的两份 PDF：题目册（含题干、选项）与解析册（含答案、解析）。提交到后台后可继续浏览、切换页面或选择下一批。</p>
             </div>
-            <span class="card-badge">省 AI 模式</span>
+            <span class="card-badge">后台解析 · 可连续上传</span>
           </div>
 
           <div class="file-grid">
@@ -705,7 +735,7 @@ onBeforeUnmount(() => {
               <input id="qb-title" v-model="titleInput" class="qb-input" type="text" maxlength="80" placeholder="例如：relax 1000题；默认取题目文件名" />
             </div>
             <button class="btn primary big import-btn" :disabled="!canImport" @click="handleImport">
-              <span v-if="importing" class="spinner small"></span>{{ importing ? '正在识别并整理…' : '上传并识别入库' }}
+              <span v-if="importing" class="spinner small"></span>{{ importing ? '正在提交后台任务…' : '提交后台识别入库' }}
             </button>
           </div>
 
@@ -720,8 +750,17 @@ onBeforeUnmount(() => {
           <div v-if="importing" class="import-progress">
             <span class="spinner"></span>
             <div>
-              <div class="ip-title">正在上传并识别题目 PDF / 解析 PDF…</div>
-              <div class="ip-sub">本地逐页抽取文本 → 按部分/章节/题号一一配对 → 本地拆分题干、选项、答案、解析 → 仅异常题批量 AI 整理。大文件（数百页）约需 20~60 秒，请勿关闭页面。</div>
+              <div class="ip-title">正在上传并提交题目 PDF / 解析 PDF 到后台…</div>
+              <div class="ip-sub">文件提交后任务立即进入后台队列，可继续浏览题库、切换页面或选择下一批 PDF；解析完成后会自动刷新结果。</div>
+            </div>
+          </div>
+          <div v-if="importJobs.length" class="async-job-panel">
+            <div class="async-job-panel-head"><strong>后台导入任务</strong><span>解析在后台进行，可继续操作或选择下一批</span></div>
+            <div v-for="job in importJobs" :key="job.id" class="async-job-row" :class="job.status">
+              <span class="async-job-status">{{ job.status_label }}</span>
+              <span class="async-job-title" :title="job.title">{{ job.title }}</span>
+              <span class="async-job-msg">{{ job.status === 'failed' ? job.error : job.message }}</span>
+              <span v-if="isJobActive(job)" class="async-job-pct">{{ job.progress }}%</span>
             </div>
           </div>
           <div v-if="importError" class="import-error">{{ importError }}</div>
@@ -1554,6 +1593,19 @@ onBeforeUnmount(() => {
 .preview-inner img { max-width: 90vw; max-height: 82vh; object-fit: contain; background: #fff; border-radius: 12px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4); }
 .preview-bar { display: flex; align-items: center; gap: 12px; font-size: 12px; color: #e2e8f0; max-width: 90vw; }
 .preview-bar span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.async-job-panel { margin-top: 12px; padding: 9px 11px 10px; border: 1px solid #d8f3ec; border-radius: 10px; background: #f6fffc; }
+.async-job-panel-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px; font-size: 11px; color: #5d7c76; }
+.async-job-panel-head strong { font-size: 11.5px; color: #0f766e; }
+.async-job-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 11px; min-width: 0; }
+.async-job-status { flex: none; padding: 1px 6px; border-radius: 999px; background: #e6f7f2; color: #0f766e; font-size: 10px; font-weight: 600; }
+.async-job-row.queued .async-job-status { background: #fef3c7; color: #92400e; }
+.async-job-row.failed .async-job-status { background: #fee2e2; color: #b91c1c; }
+.async-job-row.succeeded .async-job-status { background: #dcfce7; color: #166534; }
+.async-job-title { flex: 0 1 auto; min-width: 0; max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: #1f2f2c; }
+.async-job-msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #7a8d89; }
+.async-job-row.failed .async-job-msg { color: #b91c1c; }
+.async-job-pct { flex: none; font-variant-numeric: tabular-nums; color: #0f766e; font-size: 10px; }
 
 @media (max-width: 1180px) {
   .stat-grid { grid-template-columns: repeat(3, 1fr); }

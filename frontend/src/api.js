@@ -47,6 +47,14 @@ export const upload = (file) => {
   fd.append('file', file)
   return http.post('/api/documents/upload', fd)
 }
+// 异步上传：立即返回后台任务，解析/向量化在服务端后台线程执行
+export const uploadDocumentAsync = (file) => {
+  const fd = new FormData()
+  fd.append('file', file)
+  return http.post('/api/documents/upload-async', fd, { timeout: 120000 })
+}
+export const listJobs = (params = {}) => http.get('/api/jobs', { params })
+export const getJob = (id) => http.get(`/api/jobs/${id}`)
 
 // ---------------- 知识图谱 ----------------
 // directoryId 为空时后端默认返回首个目录；每个目录的知识点与关系相互独立
@@ -65,6 +73,16 @@ export const uploadGraphFile = (file, directoryId = null, useAi = true) => {
   fd.append('add_to_kb', 'true')
   return http.post('/api/graph/upload', fd, { timeout: 600000 })
 }
+export const uploadGraphFileAsync = (file, directoryId = null, useAi = true) => {
+  const fd = new FormData()
+  fd.append('file', file)
+  if (directoryId) fd.append('directory_id', directoryId)
+  fd.append('use_ai', useAi ? 'true' : 'false')
+  fd.append('add_to_kb', 'true')
+  return http.post('/api/graph/upload-async', fd, { timeout: 120000 })
+}
+export const extractGraphAsync = (source = null, directoryId = null) =>
+  http.post('/api/graph/extract-async', { source, directory_id: directoryId || null })
 
 export const clearGraph = (directoryId) =>
   http.delete('/api/graph', { params: directoryId ? { directory_id: directoryId } : {} })
@@ -114,6 +132,8 @@ export const listQuestionBankSubmissions = (params = {}) => http.get('/api/quest
 export const reviewQuestionBankSubmission = (id, payload) => http.post(`/api/question-bank/submissions/${id}/review`, payload)
 export const importQuestionBank = (formData) =>
   http.post('/api/question-bank/import', formData, { timeout: 600000 })
+export const importQuestionBankAsync = (formData) =>
+  http.post('/api/question-bank/import-async', formData, { timeout: 120000 })
 export const deleteQuestionBankSource = (sourceId) =>
   http.delete(`/api/question-bank/sources/${sourceId}`)
 export const createQuestionBankQuestion = (payload) => http.post('/api/question-bank/questions', payload)

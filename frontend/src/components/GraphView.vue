@@ -1,13 +1,14 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import {
-  getGraph, extractGraph, uploadGraphFile, clearGraph, searchGraph,
+  getGraph, extractGraphAsync, uploadGraphFileAsync, clearGraph, searchGraph,
   createDirectory, renameDirectory, deleteDirectory,
   submitGraphDirectoryShare, withdrawGraphDirectoryShare,
   createNode, updateNode, deleteNode,
   createEdge, updateEdge, deleteEdge,
   getNodeExplanation, generateNodeExplanation,
 } from '../api'
+import { jobState, refreshJobs, addLocalJob, isJobActive } from '../jobs'
 
 const emit = defineEmits(['ask'])
 const props = defineProps({ user: { type: Object, default: null } })
@@ -25,6 +26,8 @@ const extractSource = ref('')
 const uploading = ref(false)
 const uploadInput = ref(null)
 const uploadStatus = ref('')
+const graphJobs = computed(() => jobState.jobs.filter((j) => j.kind === 'graph_upload' || j.kind === 'graph_extract').slice(0, 5))
+const hasActiveGraphJobs = computed(() => graphJobs.value.some(isJobActive))
 const stageEl = ref(null)
 const selected = ref(null) // { kind: 'node' | 'edge', id }
 const toast = ref({ show: false, text: '', kind: 'ok' })
@@ -592,7 +595,7 @@ function relayout() {
 
 // ------------------------------------------------------------ 抽取 / 上传 / 清空
 async function runExtract() {
-  if (extracting.value || uploading.value) return
+  if (extracting.value) return
   if (!canEditCurrent.value) {
     showToast('当前图谱为只读：系统图谱仅管理员可修改，共享图谱仅创建者可修改', 'err')
     return
@@ -600,18 +603,13 @@ async function runExtract() {
   extracting.value = true
   const dirLabel = currentDirName.value || '当前目录'
   try {
-    const r = await extractGraph(extractSource.value || null, currentDirectoryId.value || null)
-    const d = r.data
-    applyGraph(d, false)
-    const modeTxt = d.mode === 'llm' ? 'AI 识别' : '规则抽取'
-    const dupTxt = d.duplicate_nodes > 0 ? `，跳过 ${d.duplicate_nodes} 个已有知识点` : ''
-    if (d.created_nodes === 0 && d.created_edges === 0) {
-      showToast(`抽取完成（${modeTxt}）：在「${dirLabel}」中没有发现新的知识点或关系${dupTxt}`)
-    } else {
-      showToast(`抽取完成（${modeTxt}）：在「${dirLabel}」新增 ${d.created_nodes} 个知识点、${d.created_edges} 条关系${dupTxt}`)
-    }
+    const r = await extractGraphAsync(extractSource.value || null, currentDirectoryId.value || null)
+    const job = r.data.job || {}
+    if (job.id) addLocalJob(job)
+    await refreshJobs()
+    showToast(`已提交后台抽取任务（${dirLabel}），可继续操作或切换页面`)
   } catch (e) {
-    showToast('抽取失败：' + errMsg(e), 'err')
+    showToast('提交抽取任务失败：' + errMsg(e), 'err')
   } finally {
     extracting.value = false
   }
@@ -626,33 +624,27 @@ function triggerUpload() {
   uploadInput.value?.click()
 }
 
-// 选择文件后依次上传解析、抽取主要知识点并合并到当前目录
+// 选择文件后快速提交到后台队列（上传文件后立即返回，解析/向量化/抽取在后台线程执行）
 async function onUploadFilesSelected(event) {
   const files = [...(event.target.files || [])]
   event.target.value = ''
-  if (!files.length || uploading.value || extracting.value) return
+  if (!files.length) return
+  if (!canEditCurrent.value) {
+    showToast('当前图谱为只读：请选择自己的私有图谱或由管理员操作系统图谱', 'err')
+    return
+  }
   uploading.value = true
-  let okCount = 0
-  let totalCreatedNodes = 0
-  let totalCreatedEdges = 0
-  let totalDuplicates = 0
+  let submitted = 0
   const failed = []
-  const modes = new Set()
   try {
     for (let i = 0; i < files.length; i++) {
       const file = files[i]
-      uploadStatus.value = files.length > 1
-        ? `正在上传并抽取（${i + 1}/${files.length}）：${file.name}`
-        : `正在上传并抽取：${file.name}`
+      uploadStatus.value = `正在提交后台解析任务（${i + 1}/${files.length}）：${file.name}`
       try {
-        const r = await uploadGraphFile(file, currentDirectoryId.value || null, true)
-        const d = r.data
-        okCount += 1
-        totalCreatedNodes += Number(d.created_nodes || 0)
-        totalCreatedEdges += Number(d.created_edges || 0)
-        totalDuplicates += Number(d.duplicate_nodes || 0)
-        if (d.mode) modes.add(d.mode)
-        applyGraph(d, false)
+        const r = await uploadGraphFileAsync(file, currentDirectoryId.value || null, true)
+        const job = r.data.job || {}
+        if (job.id) addLocalJob(job)
+        submitted += 1
       } catch (e) {
         failed.push({ name: file.name, error: errMsg(e) })
       }
@@ -661,17 +653,16 @@ async function onUploadFilesSelected(event) {
     uploading.value = false
     uploadStatus.value = ''
   }
-  const dirLabel = currentDirName.value || '当前目录'
-  if (okCount === 0) {
+  if (!submitted) {
     const first = failed[0]
     showToast(`上传抽取失败：${first ? `${first.name}（${first.error}）` : '请检查文件'}`, 'err')
     return
   }
-  const modeTxt = modes.has('llm') ? 'AI 识别' : '规则抽取'
-  const dupTxt = totalDuplicates > 0 ? `，跳过 ${totalDuplicates} 个当前目录已有知识点` : ''
-  const summary = `已上传 ${okCount} 个文件（${modeTxt}）：在「${dirLabel}」新增 ${totalCreatedNodes} 个知识点、${totalCreatedEdges} 条关系${dupTxt}`
+  await refreshJobs()
+  const dirLabel = currentDirName.value || '当前目录'
+  const summary = `已提交 ${submitted} 个后台解析/抽取任务到「${dirLabel}」，解析完成后自动刷新图谱；可继续操作或上传下一批`
   if (failed.length) {
-    showToast(`${summary}；${failed.length} 个文件失败：${failed[0].name}（${failed[0].error}）`, 'err')
+    showToast(`${summary}；${failed.length} 个提交失败：${failed[0].name}（${failed[0].error}）`, 'err')
   } else {
     showToast(summary)
   }
@@ -1218,6 +1209,36 @@ function askAbout(node) {
   emit('ask', `请结合课程资料解释知识点「${node.name}」的含义，并说明它与其他相关知识点的关系。`)
 }
 
+// ------------------------------------------------------------ 后台任务完成后刷新图谱
+const knownGraphJobStatus = new Map()
+
+async function refreshAfterGraphJobs(jobs) {
+  let needReload = false
+  for (const job of jobs) {
+    if (job.kind !== 'graph_upload' && job.kind !== 'graph_extract') continue
+    const prev = knownGraphJobStatus.get(job.id)
+    knownGraphJobStatus.set(job.id, job.status)
+    if (!prev) continue // 首次见到的任务（历史终态或挂载前已在跑）不在本页重复提示；初次加载会刷新数据
+    if (prev === job.status || isJobActive(job)) continue
+    if (job.status === 'succeeded') {
+      needReload = true
+      const r = job.result || {}
+      let detail = ''
+      if (r.created_nodes !== undefined) {
+        detail = `：新增 ${r.created_nodes} 个知识点、${r.created_edges || 0} 条关系`
+        if (r.duplicate_nodes) detail += `，跳过 ${r.duplicate_nodes} 个已有知识点`
+        if (r.mode) detail += `（${r.mode === 'llm' ? 'AI 识别' : '规则抽取'}）`
+      }
+      showToast(`后台${job.kind === 'graph_upload' ? '资料解析' : '图谱抽取'}完成「${job.title}」${detail}`)
+    } else if (job.status === 'failed') {
+      showToast(`后台任务失败「${job.title}」：${job.error || '请重试'}`, 'err')
+    }
+  }
+  if (needReload) await loadGraph(false)
+}
+
+watch(() => jobState.jobs, (jobs) => { refreshAfterGraphJobs(jobs) }, { deep: true, immediate: true })
+
 // ------------------------------------------------------------ 生命周期
 onMounted(async () => {
   await nextTick()
@@ -1253,22 +1274,32 @@ onBeforeUnmount(() => {
         />
         <button
           class="btn upload-btn" :disabled="uploading || extracting || !canEditCurrent"
-          title="上传 PDF / Word(.docx) / PPT(.pptx) / TXT / MD，AI（离线时规则）识别主要知识点并去重合并到当前目录（只读图谱不可用）"
+          title="上传 PDF / Word(.docx) / PPT(.pptx) / TXT / MD：后台解析并抽取知识点，提交后可继续操作或选择下一批（只读图谱不可用）"
           @click="triggerUpload"
-        >{{ uploading ? '上传抽取中…' : '↑ 上传资料' }}</button>
+        >{{ uploading ? '正在提交…' : '↑ 上传资料' }}</button>
         <div class="extract-group">
           <select v-model="extractSource" :disabled="extracting || uploading || !documents.length || !canEditCurrent" title="选择抽取范围">
             <option value="">全部资料</option>
             <option v-for="d in documents" :key="d.source" :value="d.source">{{ d.source }}（{{ d.chunks }} 段）</option>
           </select>
           <button class="btn primary" :disabled="extracting || uploading || !documents.length || !canEditCurrent" title="抽取并合并到当前目录" @click="runExtract">
-            {{ extracting ? '抽取中…' : '从资料抽取' }}
+            {{ extracting ? '提交中…' : '从资料抽取' }}
           </button>
         </div>
         <button class="btn" title="添加到当前目录" :disabled="!canEditCurrent" @click="openCreateNode">＋ 知识点</button>
         <button class="btn" title="连接当前目录内的两个知识点" :disabled="!canEditCurrent || graph.nodes.length < 2" @click="openCreateEdge()">＋ 关系</button>
         <button class="btn" :disabled="!graph.nodes.length" @click="relayout">重新布局</button>
         <button class="btn danger-ghost" title="清空当前目录" :disabled="!canEditCurrent || (!graph.nodes.length && !graph.edges.length)" @click="askClearGraph">清空</button>
+      </div>
+    </div>
+
+    <div v-if="graphJobs.length" class="async-job-panel">
+      <div class="async-job-panel-head"><strong>后台任务</strong><span>解析与抽取在后台进行，可继续操作或上传下一批</span></div>
+      <div v-for="job in graphJobs" :key="job.id" class="async-job-row" :class="job.status">
+        <span class="async-job-status">{{ job.status_label }}</span>
+        <span class="async-job-title" :title="job.title">{{ job.title }}</span>
+        <span class="async-job-msg">{{ job.status === 'failed' ? job.error : job.message }}</span>
+        <span v-if="isJobActive(job)" class="async-job-pct">{{ job.progress }}%</span>
       </div>
     </div>
 
@@ -1434,7 +1465,7 @@ onBeforeUnmount(() => {
 
       <div v-if="loading" class="overlay-msg">加载图谱中…</div>
 
-      <div v-else-if="!graph.nodes.length && !extracting && !uploading" class="empty-state">
+      <div v-else-if="!graph.nodes.length && !extracting && !uploading && !hasActiveGraphJobs" class="empty-state">
         <div class="empty-icon">◈</div>
         <h3>目录「{{ currentDirName }}」还没有知识点</h3>
         <p v-if="documents.length">点击上方「从资料抽取」，将知识点与关系抽取到当前目录；也可以点击「↑ 上传资料」直接上传文件，或点击「＋ 知识点」手动添加。</p>
@@ -1443,7 +1474,7 @@ onBeforeUnmount(() => {
 
       <div v-if="extracting || uploading" class="busy">
         <span class="spinner"></span>
-        <span>{{ uploading ? (uploadStatus || '正在上传并抽取知识点与关系…') : '正在从资料中抽取知识点与关系…' }}</span>
+        <span>{{ uploading ? (uploadStatus || '正在提交后台解析任务…') : '正在提交后台抽取任务…' }}</span>
       </div>
 
       <div v-if="categories.length && graph.nodes.length" class="legend">
@@ -2468,6 +2499,19 @@ onBeforeUnmount(() => {
 }
 .confirm-text { margin: 0 0 18px; font-size: 13.5px; line-height: 1.7; color: #475569; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+
+.async-job-panel { flex: none; padding: 7px 16px 8px; background: #f8fffd; border-bottom: 1px solid #dff5ef; }
+.async-job-panel-head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; font-size: 11px; color: #5d7c76; }
+.async-job-panel-head strong { font-size: 11.5px; color: #0f766e; }
+.async-job-row { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 11px; color: #4b625e; min-width: 0; }
+.async-job-status { flex: none; padding: 1px 6px; border-radius: 999px; background: #e6f7f2; color: #0f766e; font-size: 10px; font-weight: 600; }
+.async-job-row.queued .async-job-status { background: #fef3c7; color: #92400e; }
+.async-job-row.failed .async-job-status { background: #fee2e2; color: #b91c1c; }
+.async-job-row.succeeded .async-job-status { background: #dcfce7; color: #166534; }
+.async-job-title { flex: 0 1 auto; min-width: 0; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: #1f2f2c; }
+.async-job-msg { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #7a8d89; }
+.async-job-row.failed .async-job-msg { color: #b91c1c; }
+.async-job-pct { flex: none; font-variant-numeric: tabular-nums; color: #0f766e; font-size: 10px; }
 
 @media (max-width: 760px) {
   .dir-sidebar { width: 170px; }
