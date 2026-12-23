@@ -47,6 +47,11 @@ class Settings(BaseSettings):
     redis_explain_ttl_seconds: int = 21600
     redis_key_namespace: str = "llm"
 
+    # AI 回答缓存：相似问题直接复用成功回答，命中时不调用外部 API
+    qa_cache_enabled: bool = True
+    qa_cache_ttl_days: int = 14
+    qa_cache_similarity_threshold: float = 0.92
+
     # 账号与权限（登录默认开启；测试/本地演示可设 AUTH_REQUIRED=false 跳过登录）
     auth_required: bool = True
     admin_username: str = "admin"
