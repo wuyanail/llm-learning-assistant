@@ -113,6 +113,10 @@ try:
     r = c.post("/api/qa/ask", headers=ah, json={"question": "请解释一下什么是进程"})
     assert r.json()["cached"] is True and calls["answer"] == 1
     print("cross-user normalized cache hit OK, model calls:", calls["answer"])
+    ac = c.get("/api/admin/monitoring", headers=H(admin_t)).json()["ai_cache"]["range"]
+    assert ac["hits"] == 2 and ac["misses"] == 1 and ac["total"] == 3 and ac["exact_hits"] == 2
+    assert ac["hit_rate"] == 66.67 and ac["similarity_hits"] == 0 and ac["redis_hits"] == 0
+    print("monitoring ai_cache after exact hits:", ac)
 
     # 3) 不同历史不能复用；相同历史可以跨用户复用
     hist_a = [{"role": "user", "content": "你好"}, {"role": "assistant", "content": "你好！"}]
@@ -139,6 +143,9 @@ try:
     # 注意上面的上下文为空才与首次无资料请求一致
     assert ent and ent["matched"] in ("similar", "exact", "redis")
     print("fuzzy similar question cache hit OK, matched:", ent.get("matched"), "sim:", ent.get("similarity"))
+    ac = c.get("/api/admin/monitoring", headers=H(admin_t)).json()["ai_cache"]["range"]
+    assert ac["similarity_hits"] == 1 and ac["hits"] >= 3 and ac["total"] == ac["hits"] + ac["misses"]
+    print("monitoring ai_cache after fuzzy hit:", ac)
 
     # 5) 流式回答：首次真实调用；其他用户同义问题命中缓存直接流式输出
     resp = c.post("/api/qa/ask/stream", headers=ah, json={"question": "请说明TCP三次握手"})

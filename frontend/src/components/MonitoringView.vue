@@ -18,6 +18,10 @@ const labelStep = computed(() => Math.max(1, Math.ceil(daily.value.length / 12))
 const ranges = computed(() => data.value?.range || null)
 const allTime = computed(() => data.value?.all_time || null)
 const currency = computed(() => data.value?.pricing?.currency || '¥')
+const ZERO_CACHE = { hits: 0, misses: 0, total: 0, hit_rate: 0, exact_hits: 0, similarity_hits: 0, redis_hits: 0 }
+const cacheRange = computed(() => data.value?.ai_cache?.range || ZERO_CACHE)
+const cacheAll = computed(() => data.value?.ai_cache?.all_time || ZERO_CACHE)
+const cacheTotal = computed(() => Number(cacheRange.value.hits || 0) + Number(cacheRange.value.misses || 0))
 
 async function load() {
   loading.value = true
@@ -140,6 +144,35 @@ onMounted(load)
           <div class="range-stat"><span>区间成本</span><b class="cost">{{ fmtCost(ranges.cost) }}</b></div>
         </div>
         <div v-if="ranges.estimated_events" class="mon-estimate-note">区间内有 {{ fmtNum(ranges.estimated_events) }} 次调用的 Token 为字符估算值（供应商未返回 usage），成本同样为估算。</div>
+
+        <section class="mon-panel cache-panel">
+          <div class="panel-title">
+            <div>
+              <h3>AI 回答缓存 <span class="cache-tag">命中即不调用 API</span></h3>
+              <p>相似提问直接复用缓存回答，命中不产生外部 API 调用量与成本；统计覆盖启用真实模型且开启 AI 回答缓存时的查询。</p>
+            </div>
+            <span class="cache-range">近 {{ days }} 天</span>
+          </div>
+          <div class="cache-layout">
+            <div class="cache-main">
+              <span class="mon-card-label">AI 缓存命中率</span>
+              <div class="cache-rate">{{ cacheTotal ? fmtPct(cacheRange.hit_rate) : '—' }}</div>
+              <p class="cache-counts">命中 {{ fmtNum(cacheRange.hits) }} 次 / 查询 {{ fmtNum(cacheTotal) }} 次 <span>· 未命中 {{ fmtNum(cacheRange.misses) }} 次</span></p>
+            </div>
+            <div class="cache-side">
+              <div class="cache-progress" :title="`命中 ${cacheRange.hits} 次 / 查询 ${cacheTotal} 次`">
+                <div class="cache-progress-fill" :style="{ width: (cacheTotal ? Math.min(100, cacheRange.hit_rate) : 0) + '%' }"></div>
+              </div>
+              <div class="cache-kinds">
+                <span><i class="k exact"></i>精确命中 <b>{{ fmtNum(cacheRange.exact_hits) }}</b></span>
+                <span><i class="k similar"></i>相似命中 <b>{{ fmtNum(cacheRange.similarity_hits) }}</b></span>
+                <span><i class="k redis"></i>Redis 命中 <b>{{ fmtNum(cacheRange.redis_hits) }}</b></span>
+              </div>
+              <div class="cache-alltime">全部历史：命中率 <b>{{ fmtPct(cacheAll.hit_rate) }}</b> · 命中 {{ fmtNum(cacheAll.hits) }} / 查询 {{ fmtNum(cacheAll.total) }} 次 · 减少外部调用 {{ fmtNum(cacheAll.hits) }} 次</div>
+            </div>
+          </div>
+          <div v-if="!cacheTotal" class="mon-estimate-note cache-empty-note">近 {{ days }} 天暂无 AI 回答缓存查询记录。开启真实模型并提问后，相同/相似问题会复用缓存并在此显示命中率。</div>
+        </section>
 
         <section class="mon-panel">
           <div class="panel-title">
@@ -290,6 +323,26 @@ onMounted(load)
 .range-stat b { font-size: 13px; color: #0d0d0d; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .range-stat b.cost { color: #0f766e; }
 .mon-estimate-note { margin: 0 0 13px; font-size: 10.5px; color: #92400e; line-height: 1.6; }
+.cache-tag { display: inline-block; margin-left: 6px; padding: 2px 7px; border-radius: 999px; background: #ecfdf5; color: #0f766e; font-size: 10px; font-weight: 600; vertical-align: middle; }
+.cache-range { flex: none; font-size: 11px; color: #8f8f8f; padding-top: 2px; white-space: nowrap; }
+.cache-layout { display: flex; align-items: center; gap: 28px; }
+.cache-main { flex: none; min-width: 205px; }
+.cache-rate { margin: 4px 0 3px; font-size: 38px; line-height: 1.1; font-weight: 750; letter-spacing: -0.03em; color: #0d0d0d; font-variant-numeric: tabular-nums; }
+.cache-counts { margin: 0; font-size: 11.5px; line-height: 1.6; color: #8f8f8f; }
+.cache-counts span { color: #b0b0b0; }
+.cache-side { flex: 1; min-width: 0; }
+.cache-progress { height: 10px; background: #eef2f7; border-radius: 999px; overflow: hidden; }
+.cache-progress-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #34d399, #0f766e); transition: width 0.2s; }
+.cache-kinds { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 11px; }
+.cache-kinds span { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; border-radius: 999px; background: #f7f8fa; font-size: 11px; color: #737373; }
+.cache-kinds b { color: #0d0d0d; font-weight: 650; }
+.cache-kinds .k { display: inline-block; width: 7px; height: 7px; border-radius: 50%; }
+.k.exact { background: #22c55e; }
+.k.similar { background: #2563eb; }
+.k.redis { background: #f59e0b; }
+.cache-alltime { margin-top: 9px; font-size: 11px; line-height: 1.65; color: #8f8f8f; }
+.cache-alltime b { color: #0f766e; font-weight: 650; }
+.cache-empty-note { margin-top: 11px; margin-bottom: 0; }
 .mon-panel { padding: 19px 22px 20px; background: #fff; border: 1px solid #e8e8e8; border-radius: 18px; margin-bottom: 14px; min-width: 0; }
 .panel-title { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 15px; }
 .panel-title h3 { margin: 0 0 5px; font-size: 15px; color: #0d0d0d; font-weight: 650; }
@@ -346,6 +399,9 @@ onMounted(load)
   .range-stat:nth-child(4) { border-left: 0; }
   .mon-grid2 { grid-template-columns: 1fr; }
   .mon-grid2 .mon-panel { margin-bottom: 0; }
+  .cache-layout { flex-direction: column; align-items: stretch; gap: 12px; }
+  .cache-main { min-width: 0; }
+  .cache-rate { font-size: 32px; }
 }
 @media (max-width: 700px) {
   .mon-view { padding: 18px 12px 36px; }

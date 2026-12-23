@@ -191,7 +191,7 @@ COST_CURRENCY=¥
 - **统计场景**：AI 对话（`chat`）、模拟考试组卷（`exam_generate`）、主观题评阅（`exam_grade`）、知识点 AI 讲解（`explain`）、知识图谱抽取（`graph_extract`）、题库 AI 整理（`question_ai`）、向量化（`embedding`）；按发起用户归因（流式对话显式传用户，非流式通过认证上下文绑定）。
 - **Token 用量**：非流式读取响应中的 `usage`；流式请求携带 `stream_options.include_usage=true` 读取最终用量分片；供应商未返回 usage 时按字符保守估算并在界面用 `≈` 标记（`estimated`），同时统计估算次数。当前已用真实 DeepSeek 非流式/流式调用验证用量可精确记录。
 - **成本估算**：`估算成本 = Prompt Tokens × LLM_INPUT_PRICE_PER_MILLION / 1,000,000 + Completion Tokens × LLM_OUTPUT_PRICE_PER_MILLION / 1,000,000`；向量化按 `EMBEDDING_PRICE_PER_MILLION` 计。可在 `backend/.env` 设置这些键（示例值 `2 / 8 / 0` 按 DeepSeek `deepseek-flash` 高峰时段、缓存未命中价格给出，**仅为估算示例，非报价**；空闲时段折扣、缓存命中折扣、服务商调价、汇率等未计入，以实际账单为准）。未配置单价（全 0）时页面会提示成本为 0，但仍正常统计调用量/Token/耗时。
-- **页面内容**：顶部累计调用量、累计 Token、估算总成本、覆盖用户数；区间切换（近 7 / 30 / 90 天）下的调用量/成功率/Prompt/Completion/平均耗时/成本；每日调用量柱状图（蓝色成功、红色失败部分）；按场景/功能统计表（调用量、成功率、Prompt、Completion、Tokens、平均耗时、成本）；调用用户排行；调用类型拆分；最近 50 条调用记录（时间、用户、场景、类型/模型、Tokens、耗时、状态、成本、失败原因悬停）。数据生成时间、刷新按钮、移动端适配。
+- **页面内容**：顶部累计调用量、累计 Token、估算总成本、覆盖用户数；区间切换（近 7 / 30 / 90 天）下的调用量/成功率/Prompt/Completion/平均耗时/成本；**AI 回答缓存板块**（当前区间命中率、命中/未命中/查询次数、精确命中/相似命中/Redis 命中分布、进度条、全部历史命中率与减少外部调用次数）；每日调用量柱状图（蓝色成功、红色失败部分）；按场景/功能统计表（调用量、成功率、Prompt、Completion、Tokens、平均耗时、成本）；调用用户排行；调用类型拆分；最近 50 条调用记录（时间、用户、场景、类型/模型、Tokens、耗时、状态、成本、失败原因悬停）。数据生成时间、刷新按钮、移动端适配。
 - **隐私**：只保存调用元数据（时间、用户 ID/用户名、场景、模型、tokens、耗时、成功/失败、错误摘要、成本），**不保存提示词或回答正文**。测试及脚本可验证 `usage_events` 表无正文列。
 - **历史数据**：监控从本次功能上线后开始记录，升级前已发生的调用无法追溯/回填；既有聊天、题库、图谱、考试数据不受影响。
 
@@ -233,6 +233,7 @@ REDIS_KEY_NAMESPACE=llm
 - **相似度与规范化**：提问会做 NFKC 全半角/大小写统一、去尾部标点、去“请问/请解释一下/麻烦/谢谢/please”等礼貌词、统一“如何/怎么”“为何/为什么”“啥/什么”和“什么是 X / X 是什么意思 → X 是什么”句式；数学符号会被保留（`17+25` 与 `17-25` 不会被当作相同问题）。除规范化后的精确匹配外，还在同一模型/资料/历史范围内做模糊匹配（`difflib`，默认阈值 `0.92`，可配置）；例如末尾多一个“呢”的相近问法可命中。匹配结果会回填到 SQLite 和 Redis 的精确 key，后续更快。
 - **存储**：SQLite `backend/data/store/qa_cache.sqlite3` 始终可用；Redis 可用时作为 L2 精确查找缓存（不可用自动走 SQLite）。缓存条目默认 TTL 14 天（`QA_CACHE_TTL_DAYS`）；key 带项目数据目录哈希，多个项目副本/测试不串用。缓存只保存提问文本、规范化 key、回答、实际引用来源和命中信息，不保存历史正文。
 - **接口表现**：`POST /api/qa/ask` 返回 `cached: true/false`；`POST /api/qa/ask/stream` 先发 `{"type":"cache","hit":true/false}` 事件，命中时后续 `token` 来自缓存（分 24 字一块），最后照常发 `sources` 与 `done`；前端无需修改即可直接展示。缓存命中不产生外部 API 调用与调用量/成本（监控只统计真实 API 请求）。
+- **监控命中率**：每次启用 AI 回答缓存且真实模型可用时的问答查询都会记录一次缓存命中或未命中（按日期累计，不改变外部 API 调用量/成本）。「监控与成本」页面显示所选区间与全部历史的 **AI 缓存命中率 = 命中次数 ÷（命中次数 + 未命中次数）**，同时展示命中/未命中/查询次数以及精确命中、相似命中、Redis 命中分布；模拟回答或关闭 AI 回答缓存时不记录。统计数据在 `backend/data/store/usage.sqlite3` 的 `ai_cache_stats` 表。
 - **配置（`backend/.env`）**：
   ```ini
   QA_CACHE_ENABLED=true
@@ -440,7 +441,7 @@ REDIS_KEY_NAMESPACE=llm
 | PATCH | `/api/auth/users/{id}` | 修改显示名/角色/启停用/重置密码。管理员不可降级为普通用户、不可停用；超级管理员不可降级/停用；普通管理员只能管理普通用户及自己的显示名/密码，不能修改其他管理员 |
 | DELETE | `/api/auth/users/{id}` | 超级管理员可删除普通管理员和普通用户；普通管理员只能删除普通用户；超级管理员账号不可删除；不能删除当前登录账号；仍有图谱目录时需先处理；同步删除该用户题目申请记录与聊天记录 |
 | GET | `/api/profile/activity` | 当前用户个人信息热力图统计：返回 `today/start_date/end_date`、累计 `total_questions`、`checkin_days`、`current_streak`、`longest_streak`、近一年 `range_questions/range_checkin_days`，以及按周日起排的每一天 `days[{date,weekday,questions,checked_in}]`。数据来自已提交模拟考试：实际作答题数计刷题量，提交日期计打卡；管理员额外包含升级前遗留考试 |
-| GET | `/api/admin/monitoring?days=30` | **仅初始超级管理员**（其他角色 403）：平台调用量与成本统计。`days` 1~365（默认 30）控制区间 `range`、`daily`（补零每日调用/成功/失败/tokens/成本）、`scenes`、`types`、`users` 分组；`all_time` 为全部历史累计；`recent` 最近 50 条调用元数据（不含提示词/回答）；`pricing` 返回当前 `.env` 单价与币种及 `configured` 标记 |
+| GET | `/api/admin/monitoring?days=30` | **仅初始超级管理员**（其他角色 403）：平台调用量与成本统计。`days` 1~365（默认 30）控制区间 `range`、`daily`（补零每日调用/成功/失败/tokens/成本）、`scenes`、`types`、`users` 分组；`all_time` 为全部历史累计；`recent` 最近 50 条调用元数据（不含提示词/回答）；`pricing` 返回当前 `.env` 单价与币种及 `configured` 标记；`ai_cache` 返回 `all_time`、`range`（`hits/misses/total/hit_rate/exact_hits/similarity_hits/redis_hits`）与按日补零的 `daily` 缓存命中统计 |
 | GET | `/api/chats` | 当前用户的聊天列表（最新在前，含 `id/title/created_at/updated_at/message_count/preview`，不含完整消息） |
 | POST | `/api/chats` | 新建聊天会话（JSON：`title` 可省略；省略或空时标题为「新对话」，发送首条用户消息后自动取标题） |
 | GET | `/api/chats/{id}` | 获取当前用户某段聊天的完整消息（`messages` 含 `role/content/sources/time`）；非本人或不存在返回 404 |

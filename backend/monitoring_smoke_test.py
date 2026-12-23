@@ -126,6 +126,18 @@ try:
             ("use_old", yest.isoformat() + " 09:00:00", yest.isoformat(), "u_alice", "alice", "chat", "llm", "m1",
              100, 100, 200, 0, 1, 20, 0.001, "¥", ""),
         )
+    # AI 回答缓存命中统计：今天 4 命中 + 1 未命中；昨天 1 命中 + 1 未命中
+    usage_store = get_usage_store()
+    usage_store.record_cache_lookup(True, "exact")
+    usage_store.record_cache_lookup(True, "exact")
+    usage_store.record_cache_lookup(True, "similar")
+    usage_store.record_cache_lookup(True, "redis")
+    usage_store.record_cache_lookup(False, "")
+    with sqlite3.connect(str(usage_store.db_path)) as con:
+        con.execute(
+            "INSERT INTO ai_cache_stats (date, hits, misses, exact_hits, similarity_hits, redis_hits) VALUES (?,?,?,?,?,?)",
+            (yest.isoformat(), 1, 1, 1, 0, 0),
+        )
 
     # 成本：chat 1000*2/1M + 500*8/1M = 0.006；explain 300*2/1M + 200*8/1M = 0.0022；manager chat=0.01；embedding 2M*0.5/1M=1.0
     rows = db_rows()
@@ -141,6 +153,17 @@ try:
     assert at["prompt_tokens"] == 2_002_400 and at["completion_tokens"] == 1_800 and at["total_tokens"] == 2_004_200
     assert round(at["cost"], 4) == 1.0192 and at["users_count"] == 3 and at["estimated_events"] == 1
     print("all_time:", {k: at[k] for k in ("calls_total", "success_calls", "failed_calls", "total_tokens", "cost", "users_count")})
+    ac_all = data["ai_cache"]["all_time"]
+    ac_range = data["ai_cache"]["range"]
+    assert ac_range["hits"] == 5 and ac_range["misses"] == 2 and ac_range["total"] == 7
+    assert ac_range["hit_rate"] == 71.43 and ac_range["exact_hits"] == 3
+    assert ac_range["similarity_hits"] == 1 and ac_range["redis_hits"] == 1
+    assert ac_all == ac_range
+    assert len(data["ai_cache"]["daily"]) == 30
+    cache_days = {d["date"]: d for d in data["ai_cache"]["daily"]}
+    assert cache_days[today.isoformat()]["hits"] == 4 and cache_days[today.isoformat()]["misses"] == 1
+    assert cache_days[today.isoformat()]["hit_rate"] == 80.0
+    print("ai_cache all/range:", ac_all)
 
     days = {d["date"]: d for d in data["daily"]}
     assert days[today.isoformat()]["calls"] == 5 and days[today.isoformat()]["failed_calls"] == 1
@@ -159,8 +182,12 @@ try:
     # 近 1 天只包含今天，近 7 天包含昨天
     d1 = c.get("/api/admin/monitoring", params={"days": 1}, headers=H(admin_t)).json()
     assert d1["range"]["calls_total"] == 5 and len(d1["daily"]) == 1
+    assert d1["ai_cache"]["range"]["hits"] == 4 and d1["ai_cache"]["range"]["misses"] == 1 and d1["ai_cache"]["range"]["hit_rate"] == 80.0
+    assert d1["ai_cache"]["range"]["exact_hits"] == 2 and d1["ai_cache"]["range"]["similarity_hits"] == 1 and d1["ai_cache"]["range"]["redis_hits"] == 1
+    assert d1["ai_cache"]["all_time"]["total"] == 7  # 全部历史不随区间过滤
     d7 = c.get("/api/admin/monitoring", params={"days": 7}, headers=H(admin_t)).json()
     assert d7["range"]["calls_total"] == 6 and len(d7["daily"]) == 7
+    assert d7["ai_cache"]["range"]["total"] == 7
     print("aggregations OK")
 
     # 4) 真实调用层记录：非流式 chat_complete（usage 来自响应）

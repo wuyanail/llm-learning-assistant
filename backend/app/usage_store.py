@@ -109,6 +109,54 @@ class UsageStore:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_date ON usage_events(date)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_user ON usage_events(user_id, date)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_scene ON usage_events(scene, date)")
+            # AI 回答缓存查询统计（按日期累计；仅统计启用缓存时的真实查询）
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ai_cache_stats ("
+                "date TEXT PRIMARY KEY,"
+                "hits INTEGER NOT NULL DEFAULT 0,"
+                "misses INTEGER NOT NULL DEFAULT 0,"
+                "exact_hits INTEGER NOT NULL DEFAULT 0,"
+                "similarity_hits INTEGER NOT NULL DEFAULT 0,"
+                "redis_hits INTEGER NOT NULL DEFAULT 0"
+                ")"
+            )
+
+    def record_cache_lookup(self, hit: bool, matched: str = "") -> None:
+        """记录一次 AI 回答缓存查询：命中或未命中（未启用缓存/模拟回答时不会记录）。"""
+        today = _today().isoformat()
+        h = 1 if hit else 0
+        exact = 1 if (hit and matched == "exact") else 0
+        similar = 1 if (hit and matched == "similar") else 0
+        redis_hit = 1 if (hit and matched == "redis") else 0
+        try:
+            with self._lock, self._connect() as conn:
+                conn.execute(
+                    "INSERT INTO ai_cache_stats (date, hits, misses, exact_hits, similarity_hits, redis_hits) "
+                    "VALUES (?,?,?,?,?,?) "
+                    "ON CONFLICT(date) DO UPDATE SET "
+                    "hits = hits + excluded.hits, misses = misses + excluded.misses, "
+                    "exact_hits = exact_hits + excluded.exact_hits, "
+                    "similarity_hits = similarity_hits + excluded.similarity_hits, "
+                    "redis_hits = redis_hits + excluded.redis_hits",
+                    (today, h, 0 if h else 1, exact, similar, redis_hit),
+                )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _cache_agg(rows: list[sqlite3.Row | dict]) -> dict:
+        hits = sum(int(r["hits"] or 0) for r in rows)
+        misses = sum(int(r["misses"] or 0) for r in rows)
+        total = hits + misses
+        return {
+            "hits": hits,
+            "misses": misses,
+            "total": total,
+            "hit_rate": round(hits / total * 100, 2) if total else 0.0,
+            "exact_hits": sum(int(r["exact_hits"] or 0) for r in rows),
+            "similarity_hits": sum(int(r["similarity_hits"] or 0) for r in rows),
+            "redis_hits": sum(int(r["redis_hits"] or 0) for r in rows),
+        }
 
     def record(
         self,
@@ -196,6 +244,7 @@ class UsageStore:
         with self._connect() as conn:
             all_rows = conn.execute("SELECT * FROM usage_events ORDER BY ts DESC, rowid DESC").fetchall()
             recent_rows = conn.execute("SELECT * FROM usage_events ORDER BY ts DESC, rowid DESC LIMIT 50").fetchall()
+            cache_rows = conn.execute("SELECT * FROM ai_cache_stats ORDER BY date").fetchall()
         all_events = [self._row_to_event(r) for r in all_rows]
         range_events = [e for e in all_events if e["date"] >= start_s]
 
@@ -289,6 +338,23 @@ class UsageStore:
         )
         all_agg["users_count"] = len({e.get("user_id") for e in all_events if e.get("user_id")})
 
+        cache_all = [dict(r) for r in cache_rows]
+        cache_range = [r for r in cache_all if r["date"] >= start_s]
+        cache_by_date = {r["date"]: r for r in cache_range}
+        cache_daily = []
+        cur = start
+        while cur <= today:
+            ds = cur.isoformat()
+            cr = cache_by_date.get(ds) or {}
+            cache_daily.append({
+                "date": ds,
+                "hits": int(cr.get("hits") or 0),
+                "misses": int(cr.get("misses") or 0),
+                "hit_rate": round(int(cr.get("hits") or 0) / (int(cr.get("hits") or 0) + int(cr.get("misses") or 0)) * 100, 2)
+                if (int(cr.get("hits") or 0) + int(cr.get("misses") or 0)) else 0.0,
+            })
+            cur += timedelta(days=1)
+
         return {
             "generated_at": _now_iso(),
             "period": {"days": days, "start_date": start_s, "end_date": end_s},
@@ -300,6 +366,11 @@ class UsageStore:
             "users": user_list,
             "recent": [self._row_to_event(r) for r in recent_rows],
             "pricing": pricing,
+            "ai_cache": {
+                "all_time": self._cache_agg(cache_all),
+                "range": self._cache_agg(cache_range),
+                "daily": cache_daily,
+            },
         }
 
 
@@ -314,3 +385,11 @@ def record_usage_event(**kwargs: Any) -> str | None:
         return get_usage_store().record(**kwargs)
     except Exception:
         return None
+
+
+def record_ai_cache_lookup(hit: bool, matched: str = "") -> None:
+    """记录 AI 回答缓存命中/未命中（仅启用缓存且真实模型可用时由问答路由调用）。"""
+    try:
+        get_usage_store().record_cache_lookup(hit, matched)
+    except Exception:
+        pass

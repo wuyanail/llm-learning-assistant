@@ -20,6 +20,7 @@ from app.qa_cache_store import (
     context_fingerprint, get_qa_cache_store, history_fingerprint, normalize_question,
 )
 from app.store import get_store
+from app.usage_store import record_ai_cache_lookup
 
 router = APIRouter()
 
@@ -79,11 +80,14 @@ def _cached_answer(scope: dict | None) -> dict | None:
         return None
     try:
         s = scope["settings"]
-        return get_qa_cache_store().lookup(
+        hit = get_qa_cache_store().lookup(
             scope["normalized"], s.llm_model, scope["context_hash"], scope["history_hash"],
             threshold=s.qa_cache_similarity_threshold, ttl_days=s.qa_cache_ttl_days,
         )
+        record_ai_cache_lookup(bool(hit), str((hit or {}).get("matched") or ""))
+        return hit
     except Exception:
+        record_ai_cache_lookup(False, "error")
         return None  # 缓存出错不影响真实问答
 
 
